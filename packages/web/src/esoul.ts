@@ -1772,12 +1772,29 @@ function markChrome(): void {
     }
 }
 
+/** Chrome the page adds AFTER the parent asked — a replay opens a new document whose viewport brings its own
+ *  display-mode label — is named on the next frame too (one pass per frame however much the page changes). */
+let chromeWatch: MutationObserver | undefined;
+function watchChrome(): void {
+    if (chromeWatch) return;
+    let pending = 0;
+    chromeWatch = new MutationObserver(() => {
+        if (pending) return;
+        pending = requestAnimationFrame(() => {
+            pending = 0;
+            markChrome();
+        });
+    });
+    chromeWatch.observe(document.body, { childList: true, subtree: true });
+}
+
 /** F2 `esoul.chrome { mode }`: the title row goes at every width; "view" also hides the editor and refuses edits. */
 function setChrome(args: Record<string, unknown>): string {
     const mode = args["mode"];
     if (mode !== "view" && mode !== "model") throw new Error('esoul.chrome: mode is "view" or "model"');
     chromeMode = mode;
     markChrome();
+    watchChrome();
     // a drawer left open on a phone closes before the editor disappears (its scrim would cover the view)
     if (mode === "view" && phoneUi && phoneUi.scrim.style.display === "block") setDrawer(false);
     document.documentElement.dataset["esoulChrome"] = mode;

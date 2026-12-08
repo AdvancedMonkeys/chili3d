@@ -1972,6 +1972,13 @@ const tests = {
         await new Promise((res) => setTimeout(res, 1800));
         if (!(await hasBox())) return log.fail("Delete deleted the body in View");
         if ((await edits()) !== n) return log.fail("an edit left while in View");
+        // a replay opens a NEW document whose viewport brings its own display-mode label: hidden in View too
+        const again = await replay([{ id: "ch", ops: box("box", "Box", 0, 0, 40, 30, 0, 20) }]);
+        if (again.failed.length) return log.fail(again.failed[0].error);
+        await settle();
+        const afterReplay = await layout();
+        if (afterReplay.label || afterReplay.ribbon || afterReplay.sidebar || afterReplay.status)
+            return log.fail(`after a replay View shows: ${JSON.stringify(afterReplay)}`);
         // Model: chili's editor minus its title row; the model was not rebuilt
         const m = JSON.parse(content(await rpc("esoul.chrome", { mode: "model" })));
         if (m.mode !== "model") return log.fail(`chrome model answered ${JSON.stringify(m)}`);
