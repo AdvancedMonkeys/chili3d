@@ -1,6 +1,7 @@
 // The esoul runtime's own test suite — thirteen CAD scenarios a specialist needs (edit a part mid-assembly, a part built
 // on another's face, a sub-assembly, imports, fits, fillets by selector, scale, through-all cuts, world-space queries,
-// exploded views) plus the bridge contracts the ExternalSoul CAD app relies on (URL inputs, chunked exports, describe).
+// exploded views) plus the bridge contracts the ExternalSoul CAD app relies on (URL inputs, chunked exports, describe, and —
+// runtime 40 — the host's look (theme tokens, monochrome icons), View/Model chrome, selection both ways, view-only visibility, sizes).
 // Runs against dist/ (see run.mjs); a failure here stops the Pages deploy, so a runtime that breaks a contract never
 // reaches a user's tab. Written as plain node: no test framework, every test prints what it measured.
 import fs from "node:fs";
@@ -73,6 +74,100 @@ const box = (id, name, x0, y0, x1, y1, z0, h, plane = "XY") => [
     },
     { op: "extrude", id, sketch: `s_${id}`, name, depth: h },
 ];
+
+// runtime 40: the app's resolved interface-language tokens, as the CAD app sends them (dark and light).
+const DARK_TOKENS = {
+    ground: "#1a1816",
+    surface: "#221f1c",
+    raised: "#2b2723",
+    sunk: "#141210",
+    ink: "#efe9df",
+    ink2: "#b9b0a3",
+    ink3: "#8a8175",
+    line: "rgb(58, 53, 48)",
+    lineSoft: "rgba(255, 240, 220, 0.06)",
+    lineStrong: "#4a443d",
+    hover: "rgba(255, 240, 220, 0.08)",
+    press: "rgba(255, 240, 220, 0.14)",
+    accent: "#c8743a",
+    accentInk: "#1a1816",
+    hue: "#e0663a",
+    bad: "#e5484d",
+    warn: "#f5a524",
+    scrim: "rgba(0, 0, 0, 0.5)",
+    shadow: "0 8px 24px rgba(0, 0, 0, 0.4)",
+};
+const LIGHT_TOKENS = {
+    ...DARK_TOKENS,
+    ground: "#efe9dd",
+    surface: "#f7f2e9",
+    raised: "#fbf8f2",
+    sunk: "#e9e2d5",
+    ink: "#2b2620",
+    ink2: "#6b6257",
+    ink3: "#9c9286",
+    line: "#d9d2c5",
+    lineStrong: "#c3bbac",
+    hover: "rgba(70, 48, 22, 0.08)",
+    press: "rgba(70, 48, 22, 0.14)",
+    shadow: "0 2px 10px rgba(60, 40, 20, 0.12)",
+};
+/** Two animation frames: the layout and the view's resize have happened. */
+async function settle() {
+    await rt.page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await new Promise((r) => setTimeout(r, 300));
+}
+/** Pixels of an element's screenshot (its middle, when `inset` cuts a fraction off each side): "blue" counts chili's
+ *  icon blues, "notGround" every pixel that differs from the clip's top-left corner (what is drawn over the ground). */
+async function pixels(selector, kind, save, inset = 0) {
+    await settle();
+    const clip = await rt.page.evaluate(
+        (sel, inset) => {
+            const b = document.querySelector(sel)?.getBoundingClientRect();
+            if (!b) return null;
+            return {
+                x: b.x + b.width * inset,
+                y: b.y + b.height * inset,
+                width: b.width * (1 - 2 * inset),
+                height: b.height * (1 - 2 * inset),
+            };
+        },
+        selector,
+        inset,
+    );
+    if (!clip || clip.width < 1 || clip.height < 1) return { count: 0 };
+    const b64 = await rt.page.screenshot({ clip, encoding: "base64" });
+    if (save) fs.writeFileSync(path.join(OUT, `${save}.png`), Buffer.from(b64, "base64"));
+    return rt.page.evaluate(
+        async (b64, kind) => {
+            const img = new Image();
+            img.src = `data:image/png;base64,${b64}`;
+            await img.decode();
+            const c = document.createElement("canvas");
+            c.width = img.width;
+            c.height = img.height;
+            const ctx = c.getContext("2d");
+            ctx.drawImage(img, 0, 0);
+            const d = ctx.getImageData(0, 0, c.width, c.height).data;
+            const [r0, g0, b0] = [d[0], d[1], d[2]];
+            // chili's icon blues ((0,132,200), (18,150,219) …), two in a row: text's subpixel fringes are one wide
+            const blue = (i) => d[i + 1] > 110 && d[i + 2] > 170 && d[i + 2] > d[i] + 80;
+            let count = 0;
+            for (let i = 4; i < d.length; i += 4) {
+                const [r, g, b] = [d[i], d[i + 1], d[i + 2]];
+                if (
+                    kind === "blue"
+                        ? blue(i) && blue(i - 4)
+                        : Math.abs(r - r0) + Math.abs(g - g0) + Math.abs(b - b0) > 12
+                )
+                    count++;
+            }
+            return { count };
+        },
+        b64,
+        kind,
+    );
+}
 
 const tests = {
     // T1 — a variable drives depths; changing it replays the whole model (the parametric spine).
@@ -1705,6 +1800,389 @@ const tests = {
             return log.fail(
                 "the plate's top (+z at 3) and bottom (−z at 0) planes must be read back with their normals",
             );
+        return log.ok();
+    },
+    // E9 — esoul.theme { mode, tokens } (runtime 40, F1): the host's resolved tokens are written over chili's own
+    //      variables (a panel, the viewport's ground, a shadow); new tokens re-apply; a value that is not a colour is
+    //      named, not written; without tokens the runtime is exactly what it was (the variable back to its old value).
+    async E9(log) {
+        const css = (name) =>
+            rt.page.evaluate(
+                (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim(),
+                name,
+            );
+        const viewportGround = () =>
+            rt.page.evaluate(() => {
+                const v = document.querySelector("chili-uiview")?.parentElement?.parentElement;
+                return v ? getComputedStyle(v).backgroundColor : null;
+            });
+        const start = JSON.parse(content(await rpc("esoul.theme", {})));
+        if (start.themed !== false)
+            return log.fail(`a theme call without tokens answered themed=${start.themed}`);
+        const plainPanel = await css("--panel-background-color");
+        const plainGround = await viewportGround();
+        const r1 = await rpc("esoul.theme", { mode: "dark", tokens: DARK_TOKENS });
+        if (!r1.ok) return log.fail(`theme: ${r1.error}`);
+        const a1 = JSON.parse(content(r1));
+        if (!a1.ok || a1.mode !== "dark" || a1.themed !== true || a1.ignored)
+            return log.fail(`theme with tokens answered ${content(r1)}`);
+        const panel = await css("--panel-background-color");
+        const shadow = await css("--panel-shadow");
+        const ground = await viewportGround();
+        log.note(`panel ${plainPanel} → ${panel}; viewport ${plainGround} → ${ground}; shadow "${shadow}"`);
+        if (panel !== DARK_TOKENS.surface)
+            return log.fail(`--panel-background-color is ${panel}, not surface`);
+        if (ground !== "rgb(26, 24, 22)")
+            return log.fail(`the viewport's ground is ${ground}, not the ground token`);
+        if (shadow !== DARK_TOKENS.shadow) return log.fail(`--panel-shadow is "${shadow}"`);
+        if ((await css("--primary-color")) !== DARK_TOKENS.hue)
+            return log.fail("--primary-color is not the hue");
+        // new tokens (the app's light theme) re-apply over the old ones
+        const r2 = JSON.parse(content(await rpc("esoul.theme", { mode: "light", tokens: LIGHT_TOKENS })));
+        if (r2.themed !== true || r2.mode !== "light")
+            return log.fail(`re-theme answered ${JSON.stringify(r2)}`);
+        if ((await css("--panel-background-color")) !== LIGHT_TOKENS.surface)
+            return log.fail("new tokens did not re-apply");
+        // a value that is not a colour, and a key that is not a token, are named and not written
+        const r3 = JSON.parse(
+            content(
+                await rpc("esoul.theme", {
+                    mode: "light",
+                    tokens: { ...LIGHT_TOKENS, hue: "nope", glow: "#fff" },
+                }),
+            ),
+        );
+        if (!r3.themed || !r3.ignored?.includes("hue") || !r3.ignored?.includes("glow"))
+            return log.fail(`bad tokens answered ${JSON.stringify(r3)}`);
+        if ((await css("--primary-color")) === "nope") return log.fail("an invalid colour was written");
+        // without tokens: back to exactly what it was
+        const r4 = JSON.parse(content(await rpc("esoul.theme", { mode: start.mode })));
+        if (r4.themed !== false) return log.fail(`untheme answered ${JSON.stringify(r4)}`);
+        const back = await css("--panel-background-color");
+        if (back !== plainPanel)
+            return log.fail(`untheme left --panel-background-color at ${back} (was ${plainPanel})`);
+        if ((await viewportGround()) !== plainGround)
+            return log.fail("untheme left the viewport's ground changed");
+        return log.ok();
+    },
+    // E10 — F6: themed, chili's coloured icons draw in ink-2 (a symbol's blue fill computes to the ink-2 token; the
+    //       ribbon's blue pixels are gone from a screenshot); untheming gives them their colours back.
+    async E10(log) {
+        const start = JSON.parse(content(await rpc("esoul.theme", {})));
+        const symbolFill = () =>
+            rt.page.evaluate(() => {
+                const el = Array.from(document.querySelectorAll("symbol [fill]")).find(
+                    (e) => (e.getAttribute("fill") ?? "").toLowerCase() === "#1296db",
+                );
+                return el ? getComputedStyle(el).fill : null;
+            });
+        const ribbonBlue = async () => (await pixels("chili-ribbon", "blue")).count;
+        const blue0 = await ribbonBlue();
+        const fill0 = await symbolFill();
+        await rpc("esoul.theme", { mode: "light", tokens: LIGHT_TOKENS });
+        await settle();
+        const blue1 = await ribbonBlue();
+        const fill1 = await symbolFill();
+        await rpc("esoul.theme", { mode: start.mode });
+        await settle();
+        const blue2 = await ribbonBlue();
+        const fill2 = await symbolFill();
+        log.note(
+            `ribbon blue pixels ${blue0} → themed ${blue1} → unthemed ${blue2}; symbol fill ${fill0} → ${fill1} → ${fill2}`,
+        );
+        if (fill0 !== "rgb(18, 150, 219)") return log.fail(`the test icon's own fill reads ${fill0}`);
+        if (fill1 !== "rgb(107, 98, 87)")
+            return log.fail(`themed, the icon's blue fill is ${fill1}, not ink-2`);
+        if (fill2 !== fill0) return log.fail(`unthemed, the icon's fill is ${fill2}`);
+        if (blue0 < 300)
+            return log.fail(`the unthemed ribbon shows only ${blue0} blue pixels — the probe sees nothing`);
+        if (blue1 > blue0 / 50) return log.fail(`themed, the ribbon still shows ${blue1} blue pixels`);
+        if (blue2 < blue0 * 0.9) return log.fail("unthemed, the ribbon's colours did not come back");
+        return log.ok();
+    },
+    // E11 — esoul.chrome { mode } (F2): the title row hidden; View hides the ribbon, sidebar, status bar and the
+    //       display-mode label, keeps the view buttons, refuses an editing key (Delete on a selected body changes
+    //       nothing and no edit leaves), and the viewport GROWS (never the 300×150 default); Model brings the editor
+    //       back without the title row, and there the same Delete deletes (so the View check bites). No reload.
+    async E11(log) {
+        const r = await replay([{ id: "ch", ops: box("box", "Box", 0, 0, 40, 30, 0, 20) }]);
+        if (r.failed.length) return log.fail(r.failed[0].error);
+        const layout = () =>
+            rt.page.evaluate(() => {
+                const shown = (el) =>
+                    !!el && getComputedStyle(el).display !== "none" && el.getBoundingClientRect().height > 0;
+                const ribbon = document.querySelector("chili-ribbon");
+                const view = document.querySelector("chili-uiview");
+                // the 3D canvas: the biggest one (the axis gizmo is a 100×100 canvas of its own)
+                const canvas = Array.from(view?.querySelectorAll("canvas") ?? []).sort(
+                    (a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight,
+                )[0];
+                const label = Array.from(view?.children ?? []).find((c) =>
+                    /^\s*\[/.test(c.textContent ?? ""),
+                );
+                const sidebar =
+                    document.querySelector("chili-editor")?.firstElementChild?.children[1]?.children[0];
+                const fit = Array.from(view?.querySelectorAll("use") ?? []).find((u) =>
+                    (u.getAttribute("href") ?? u.getAttribute("xlink:href") ?? "").endsWith(
+                        "icon-fitcontent",
+                    ),
+                );
+                return {
+                    title: shown(ribbon?.children[0]),
+                    ribbon: shown(ribbon),
+                    sidebar: shown(sidebar),
+                    status: shown(document.querySelector("chili-statusbar")),
+                    label: shown(label),
+                    fitButton: shown(fit?.closest("svg")),
+                    view: { w: view?.clientWidth ?? 0, h: view?.clientHeight ?? 0 },
+                    canvas: { w: canvas?.clientWidth ?? 0, h: canvas?.clientHeight ?? 0 },
+                    readies: window.__msgs.filter((m) => m.type === "ready").length,
+                };
+            });
+        const edits = () => rt.page.evaluate(() => window.__msgs.filter((m) => m.type === "edit").length);
+        const hasBox = async () =>
+            JSON.parse(content(await rpc("esoul.bodies", {}))).bodies.some((b) => b.nodeId === "ch:box");
+        const before = await layout();
+        if (!before.title || !before.ribbon || !before.sidebar || !before.status || !before.label)
+            return log.fail(`before esoul.chrome the editor must be whole: ${JSON.stringify(before)}`);
+        const v = await rpc("esoul.chrome", { mode: "view" });
+        if (!v.ok || content(v) !== JSON.stringify({ ok: true, mode: "view" }))
+            return log.fail(`chrome view answered ${v.ok ? content(v) : v.error}`);
+        await settle();
+        const inView = await layout();
+        log.note(
+            `view ${before.view.w}×${before.view.h} → ${inView.view.w}×${inView.view.h} (canvas ${inView.canvas.w}×${inView.canvas.h})`,
+        );
+        if (inView.title || inView.ribbon || inView.sidebar || inView.status || inView.label)
+            return log.fail(`View still shows: ${JSON.stringify(inView)}`);
+        if (!inView.fitButton) return log.fail("View hid the view buttons");
+        if (inView.view.w < before.view.w || inView.view.h < before.view.h)
+            return log.fail("the viewport shrank in View");
+        if (Math.abs(inView.canvas.w - inView.view.w) > 2 || Math.abs(inView.canvas.h - inView.view.h) > 2)
+            return log.fail(`the canvas (${inView.canvas.w}×${inView.canvas.h}) does not fill the viewport`);
+        if (inView.readies !== before.readies) return log.fail("switching the chrome reloaded the runtime");
+        // an editing key in View: Delete on a selected body changes nothing, and no edit leaves
+        const sel = JSON.parse(content(await rpc("esoul.select", { nodes: ["ch:box"] })));
+        if (sel.nodes?.[0] !== "ch:box") return log.fail(`esoul.select answered ${JSON.stringify(sel)}`);
+        let n = await edits();
+        await rt.page.keyboard.press("Delete");
+        await rt.page.keyboard.down("Control");
+        await rt.page.keyboard.press("z");
+        await rt.page.keyboard.up("Control");
+        await new Promise((res) => setTimeout(res, 1800));
+        if (!(await hasBox())) return log.fail("Delete deleted the body in View");
+        if ((await edits()) !== n) return log.fail("an edit left while in View");
+        // Model: chili's editor minus its title row; the model was not rebuilt
+        const m = JSON.parse(content(await rpc("esoul.chrome", { mode: "model" })));
+        if (m.mode !== "model") return log.fail(`chrome model answered ${JSON.stringify(m)}`);
+        await settle();
+        const inModel = await layout();
+        log.note(`model ${inModel.view.w}×${inModel.view.h}`);
+        if (inModel.title) return log.fail("Model shows the title row");
+        if (!inModel.ribbon || !inModel.sidebar || !inModel.status || !inModel.label)
+            return log.fail(`Model must show chili's editor: ${JSON.stringify(inModel)}`);
+        if (inModel.view.w < 200 || inModel.view.h < 200 || inModel.canvas.w < 200)
+            return log.fail(`the viewport collapsed in Model: ${JSON.stringify(inModel)}`);
+        if (!(await hasBox())) return log.fail("switching to Model lost the body");
+        // the same key in Model deletes (the View check above is not vacuous)
+        await rpc("esoul.select", { nodes: ["ch:box"] });
+        n = await edits();
+        await rt.page.keyboard.press("Delete");
+        await rt.page.waitForFunction(
+            (n) => window.__msgs.filter((m) => m.type === "edit").length > n,
+            { timeout: 15000 },
+            n,
+        );
+        if (await hasBox()) return log.fail("Delete in Model did not delete (the View check proves nothing)");
+        return log.ok();
+    },
+    // E12 — selection both ways (F4): esoul.select selects by id ([] clears) and answers the ids it found; a person's
+    //       click in the viewport is posted as { type:"selection", nodes } ONLY after esoul.accept { selection:true };
+    //       accept { delta } and accept { selection } each leave the other flag as it was; the parent's own select is
+    //       not echoed back.
+    async E12(log) {
+        const r = await replay([
+            {
+                id: "sel",
+                ops: [
+                    ...box("a", "Big", -20, -20, 20, 20, 0, 10),
+                    ...box("b", "Far", 300, 300, 310, 310, 0, 10),
+                ],
+            },
+        ]);
+        if (r.failed.length) return log.fail(r.failed[0].error);
+        const s1 = JSON.parse(content(await rpc("esoul.select", { nodes: ["sel:a", "no-such-node"] })));
+        if (JSON.stringify(s1) !== JSON.stringify({ ok: true, nodes: ["sel:a"] }))
+            return log.fail(`esoul.select answered ${JSON.stringify(s1)}`);
+        const s2 = JSON.parse(content(await rpc("esoul.select", { nodes: [] })));
+        if (JSON.stringify(s2.nodes) !== "[]")
+            return log.fail(`esoul.select [] answered ${JSON.stringify(s2)}`);
+        // the camera straight down on Big: the viewport's centre is on it, a corner is on nothing
+        await rpc("esoul.camera", {
+            lookAt: { eye: { x: 0, y: 0, z: 150 }, target: { x: 0, y: 0, z: 0 }, up: { x: 0, y: 1, z: 0 } },
+        });
+        const rect = await rt.page.evaluate(() => {
+            const b = document.querySelector("chili-uiview").getBoundingClientRect();
+            return { x: b.x, y: b.y, w: b.width, h: b.height };
+        });
+        const click = async (fx, fy) => {
+            const x = rect.x + rect.w * fx;
+            const y = rect.y + rect.h * fy;
+            await rt.page.mouse.move(x - 3, y - 3);
+            await rt.page.mouse.move(x, y, { steps: 3 });
+            await new Promise((res) => setTimeout(res, 150));
+            await rt.page.mouse.down();
+            await rt.page.mouse.up();
+            await new Promise((res) => setTimeout(res, 400));
+        };
+        const onBig = () => click(0.5, 0.5);
+        const onNothing = () => click(0.25, 0.8);
+        const selections = () =>
+            rt.page.evaluate(() => window.__msgs.filter((m) => m.type === "selection").map((m) => m.nodes));
+        const n0 = (await selections()).length;
+        await onBig();
+        await onNothing();
+        if ((await selections()).length !== n0)
+            return log.fail("a selection was posted before the parent opted in");
+        // accept { delta } alone leaves selection off ...
+        const a1 = JSON.parse(content(await rpc("esoul.accept", { delta: true })));
+        if (a1.delta !== true || a1.selection !== false)
+            return log.fail(`accept {delta} answered ${JSON.stringify(a1)}`);
+        await onBig();
+        await onNothing();
+        if ((await selections()).length !== n0)
+            return log.fail("accept {delta} turned the selection messages on");
+        // ... and accept { selection } leaves delta on
+        const a2 = JSON.parse(content(await rpc("esoul.accept", { selection: true })));
+        if (a2.delta !== true || a2.selection !== true)
+            return log.fail(`accept {selection} answered ${JSON.stringify(a2)}`);
+        await onBig();
+        const after1 = await selections();
+        await onNothing();
+        const after2 = await selections();
+        log.note(`posted: ${JSON.stringify(after2.slice(n0))}`);
+        if (JSON.stringify(after1.slice(n0)) !== JSON.stringify([["sel:a"]]))
+            return log.fail(`a click on Big posted ${JSON.stringify(after1.slice(n0))}`);
+        if (JSON.stringify(after2.slice(n0)) !== JSON.stringify([["sel:a"], []]))
+            return log.fail(`a click on nothing posted ${JSON.stringify(after2.slice(n0))}`);
+        // the parent's own select is not echoed
+        await rpc("esoul.select", { nodes: ["sel:b"] });
+        await new Promise((res) => setTimeout(res, 400));
+        if ((await selections()).length !== after2.length)
+            return log.fail("esoul.select was echoed back as a selection");
+        // accept { delta:false } leaves selection on
+        const a3 = JSON.parse(content(await rpc("esoul.accept", { delta: false })));
+        if (a3.delta !== false || a3.selection !== true)
+            return log.fail(`accept {delta:false} answered ${JSON.stringify(a3)}`);
+        const a4 = JSON.parse(content(await rpc("esoul.accept", { delta: true, selection: false })));
+        if (a4.delta !== true || a4.selection !== false)
+            return log.fail(`accept {both} answered ${JSON.stringify(a4)}`);
+        await rpc("esoul.select", { nodes: [] });
+        return log.ok();
+    },
+    // E13 — esoul.visible (F5): a body hidden in the VIEW (its pixels leave the screenshot) — no edit leaves, the
+    //       model still says visible, a rebuild keeps it hidden — and shown again.
+    async E13(log) {
+        const steps = [{ id: "vis", ops: box("box", "Box", -15, -15, 15, 15, 0, 15) }];
+        const r = await replay(steps);
+        if (r.failed.length) return log.fail(r.failed[0].error);
+        await rpc("esoul.camera", {
+            lookAt: { eye: { x: 0, y: 0, z: 130 }, target: { x: 0, y: 0, z: 0 }, up: { x: 0, y: 1, z: 0 } },
+        });
+        const drawn = async () => (await pixels("chili-uiview", "notGround", undefined, 0.25)).count;
+        const edits = () => rt.page.evaluate(() => window.__msgs.filter((m) => m.type === "edit").length);
+        const shown0 = await drawn();
+        const n = await edits();
+        const h = await rpc("esoul.visible", { node: "vis:box", visible: false });
+        if (!h.ok || content(h) !== JSON.stringify({ ok: true, node: "vis:box", visible: false }))
+            return log.fail(`visible false answered ${h.ok ? content(h) : h.error}`);
+        const hidden = await drawn();
+        await new Promise((res) => setTimeout(res, 1800));
+        if ((await edits()) !== n) return log.fail("hiding a body left as a hand edit");
+        const doc = JSON.parse(content(await rpc("esoul.serialize", {})));
+        const findById = (o, id) => {
+            if (!o || typeof o !== "object") return undefined;
+            if (o.id === id) return o;
+            for (const v of Object.values(o)) {
+                const f = findById(v, id);
+                if (f) return f;
+            }
+            return undefined;
+        };
+        const node = findById(doc, "vis:box");
+        if (!node) return log.fail("the box is not in the serialized document");
+        const stored = node.visible === false || node.properties?.visible === false;
+        // a rebuild (a replay of the same steps) keeps the parent's choice
+        await replay(steps);
+        await rpc("esoul.camera", {
+            lookAt: { eye: { x: 0, y: 0, z: 130 }, target: { x: 0, y: 0, z: 0 }, up: { x: 0, y: 1, z: 0 } },
+        });
+        const afterRebuild = await drawn();
+        const s = await rpc("esoul.visible", { node: "vis:box", visible: true });
+        if (!s.ok || JSON.parse(content(s)).visible !== true)
+            return log.fail(`visible true answered ${content(s)}`);
+        const shown1 = await drawn();
+        log.note(`drawn pixels ${shown0} → hidden ${hidden} → rebuilt ${afterRebuild} → shown ${shown1}`);
+        // what stays when the box is hidden is the floor axes crossing the middle of the view
+        if (shown0 - hidden < 2000)
+            return log.fail(`hiding the box took only ${shown0 - hidden} pixels away`);
+        if (stored) return log.fail("hiding wrote visible:false into the model");
+        if (Math.abs(afterRebuild - hidden) > 50) return log.fail("a rebuild drew the hidden box again");
+        if (Math.abs(shown1 - shown0) > shown0 * 0.05) return log.fail("the box did not come back");
+        if ((await edits()) !== n) return log.fail("showing a body left as a hand edit");
+        const bad = await rpc("esoul.visible", { node: "no-such-node", visible: false });
+        if (bad.ok) return log.fail("an unknown node was accepted");
+        return log.ok();
+    },
+    // E14 — sizes in reports (F7): a known 10 × 20 × 30 box carries bbox { min, max } and volume 6000 mm³ in every
+    //       path that reports bodies — a program step, esoul.bodies, a delta edit step, a snapshot edit step, and
+    //       esoul.applyStep.
+    async E14(log) {
+        const program = { id: "sz", ops: box("box", "Box", 0, 0, 10, 20, 0, 30) };
+        const ok = (b, where) => {
+            if (!b) return `${where}: the box is not reported`;
+            if (!b.bbox?.min || !b.bbox?.max)
+                return `${where}: no bbox { min, max } (${JSON.stringify(b).slice(0, 160)})`;
+            const { min, max } = b.bbox;
+            if (
+                ![min.x, min.y, min.z].every((x) => near(x, 0)) ||
+                !near(max.x, 10) ||
+                !near(max.y, 20) ||
+                !near(max.z, 30)
+            )
+                return `${where}: bbox ${JSON.stringify(b.bbox)}`;
+            if (!near(b.volume, 6000, 0.5)) return `${where}: volume ${b.volume}`;
+            return null;
+        };
+        const find = (bodies) => bodies.find((b) => b.nodeId === "sz:box");
+        const r1 = await replay([program]);
+        if (r1.failed.length) return log.fail(r1.failed[0].error);
+        const delta = {
+            v: 1,
+            ops: [{ op: "set", target: { nodeId: "sz:box" }, property: "name", value: "Box 2" }],
+        };
+        const fails = [ok(find(r1.applied[0].bodies), "program step")];
+        fails.push(ok(find(JSON.parse(content(await rpc("esoul.bodies", {}))).bodies), "esoul.bodies"));
+        const r2 = await replay([program, { id: "d", kind: "edit", delta }]);
+        fails.push(
+            r2.failed.length ? `delta: ${r2.failed[0].error}` : ok(find(r2.applied[1].bodies), "delta step"),
+        );
+        const serialized = content(await rpc("esoul.serialize", {}));
+        const r3 = await replay([{ id: "snap", kind: "edit", serialized }]);
+        fails.push(
+            r3.failed.length
+                ? `snapshot: ${r3.failed[0].error}`
+                : ok(find(r3.applied[0].bodies), "snapshot step"),
+        );
+        const a = await rpc("esoul.applyStep", {
+            step: { id: "d2", kind: "edit", delta: { v: 1, ops: [{ ...delta.ops[0], value: "Box 3" }] } },
+        });
+        fails.push(
+            a.ok ? ok(find(JSON.parse(content(a)).applied[0].bodies), "applyStep") : `applyStep: ${a.error}`,
+        );
+        const bad = fails.filter(Boolean);
+        if (bad.length) return log.fail(bad.join("; "));
+        log.note("bbox { min, max } + volume on the program, bodies, delta, snapshot and applyStep paths");
         return log.ok();
     },
 };

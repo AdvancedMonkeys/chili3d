@@ -35,19 +35,31 @@ import {
     Matrix4,
     NodeLinkedListHistoryRecord,
     PropertyHistoryRecord,
+    PubSub,
     Serializer,
     ShapeTypes,
     Transaction,
+    VisualConfig,
     VisualNode,
     type XYZ,
 } from "@chili3d/core";
 import { withShapeCache } from "@chili3d/parametric";
+import {
+    faceTransparentMaterial,
+    highlightFaceMaterial,
+    highlightVertexMaterial,
+    hilightDashedEdgeMaterial,
+    hilightEdgeMaterial,
+    selectedEdgeMaterial,
+    selectedFaceColoredMaterial,
+    selectedVertexMaterial,
+} from "@chili3d/three/src/materials";
 import { Editor, MainWindow, RibbonUI } from "@chili3d/ui";
 import { Loading } from "./loading";
 
 const TAG = "esoulCad";
 const VERSION = 1;
-const RUNTIME_VERSION = "chili3d-0.7.1+esoul.39";
+const RUNTIME_VERSION = "chili3d-0.7.1+esoul.40";
 const EDIT_DEBOUNCE_MS = 1200;
 
 const params = new URLSearchParams(window.location.search);
@@ -67,6 +79,9 @@ let driving = 0;
  *  the whole-document snapshot it always did — a tab holding an older app build across a runtime deploy keeps
  *  recording its edits instead of throwing on a shape it never asked for (lesson 2, learned twice). */
 let parentAcceptsDelta = false;
+/** The parent said (`esoul.accept { selection:true }`, runtime 40) it takes the person's selection of bodies as
+ *  `{ type:"selection", nodes }` messages. Off until then: an older parent never meets a message it did not ask for. */
+let parentAcceptsSelection = false;
 
 function post(message: Record<string, unknown>) {
     if (!parentOrigin) return;
@@ -121,6 +136,7 @@ async function openFresh(): Promise<IDocument> {
         const prev = app.activeView?.document;
         const doc = await app.newDocument(DOCUMENT_NAME);
         dropDocument(prev, doc);
+        watchSelection(doc);
         return doc;
     } finally {
         driving--;
@@ -141,6 +157,7 @@ async function openSnapshot(serialized: string): Promise<IDocument> {
                 "the snapshot could not be loaded (its document version does not match this runtime)",
             );
         dropDocument(prev, doc);
+        watchSelection(doc);
         return doc;
     } finally {
         driving--;
@@ -1187,7 +1204,10 @@ async function replay(args: ReplayArgs): Promise<ToolResult> {
 }
 
 async function finish(applied: Applied[]): Promise<ToolResult> {
-    if (app?.activeView?.document) lastKnownNames = topNames(app.activeView.document);
+    if (app?.activeView?.document) {
+        lastKnownNames = topNames(app.activeView.document);
+        reapplyHidden(app.activeView.document);
+    }
     settleView();
     try {
         await callTool("fit_content", {});
@@ -1397,7 +1417,11 @@ async function applyStep(args: { step: ReplayStep }): Promise<string> {
             forgetPendingEdit();
         }
     }
-    if (app?.activeView?.document) lastKnownNames = topNames(app.activeView.document);
+    if (app?.activeView?.document) {
+        lastKnownNames = topNames(app.activeView.document);
+        reapplyHidden(app.activeView.document);
+        app.activeView.update();
+    }
     return JSON.stringify({ applied: [a], runtimeVersion: RUNTIME_VERSION });
 }
 
@@ -1429,6 +1453,474 @@ async function simulateEdit(args: { ops: SimulatedEditOp[] }): Promise<string> {
     return JSON.stringify({ ok: true, ops: ops.length, pendingEdit: !!editTimer });
 }
 
+// ------------------------------------------------------- the host's look, chrome, selection, visibility (runtime 40)
+//
+// Four opt-in surfaces the redesigned CAD app drives (cad.md §8, §10 F1–F6). Each does nothing until the parent
+// calls it, so a tab holding an older app build sees runtime 39's behaviour exactly (lesson 2).
+
+/** The token names `esoul.theme { tokens }` takes: the app's resolved interface-language tokens. */
+const TOKEN_KEYS = [
+    "ground",
+    "surface",
+    "raised",
+    "sunk",
+    "ink",
+    "ink2",
+    "ink3",
+    "line",
+    "lineSoft",
+    "lineStrong",
+    "hover",
+    "press",
+    "accent",
+    "accentInk",
+    "hue",
+    "bad",
+    "warn",
+    "scrim",
+    "shadow",
+] as const;
+type TokenKey = (typeof TOKEN_KEYS)[number];
+
+/** Which of chili's CSS variables each token writes (cad.md §8). `sunk` and `accentInk` have no chili variable: they
+ *  are published as `--esoul-sunk` / `--esoul-accent-ink` for the runtime's own chrome. */
+const TOKEN_VARIABLES: Record<TokenKey, string[]> = {
+    ground: ["--background-color", "--viewport-background-color", "--input-background-color"],
+    surface: ["--panel-background-color", "--titlebar-background-color", "--statusbar-background-color"],
+    raised: ["--control-background-color", "--button-secondary-background", "--title-checked"],
+    sunk: ["--esoul-sunk"],
+    ink: [
+        "--foreground-color",
+        "--titlebar-forground-color",
+        "--statusbar-foreground-color",
+        "--input-text-color",
+    ],
+    ink2: ["--foreground-secondary-color"],
+    ink3: ["--foreground-muted-color"],
+    line: ["--border-color"],
+    lineSoft: ["--loading-border-color"],
+    lineStrong: ["--border-hover-color", "--input-border-color"],
+    hover: ["--hover-background-color", "--panel-hover-background-color", "--button-secondary-hover"],
+    press: ["--active-background-color", "--checked-color", "--title-background"],
+    accent: ["--button-primary-background", "--button-primary-hover"],
+    accentInk: ["--esoul-accent-ink"],
+    hue: ["--primary-color", "--secondary-color"],
+    bad: ["--error-color"],
+    warn: ["--warning-color"],
+    scrim: ["--backdrop-color"],
+    shadow: ["--panel-shadow"],
+};
+
+type Rgba = { r: number; g: number; b: number; a: number };
+let colourContext: CanvasRenderingContext2D | null | undefined;
+/** Any CSS colour the browser can paint (hex, rgb(), oklch(), a name) as sRGB bytes, or undefined when it is not one. */
+function parseColour(s: unknown): Rgba | undefined {
+    if (typeof s !== "string" || !s.trim() || s.length > 120) return undefined;
+    if (colourContext === undefined) {
+        const c = document.createElement("canvas");
+        c.width = 1;
+        c.height = 1;
+        colourContext = c.getContext("2d", { willReadFrequently: true });
+    }
+    const ctx = colourContext;
+    if (!ctx) return undefined;
+    // an invalid colour leaves fillStyle as it was: two different starting values tell it apart from a valid one
+    ctx.fillStyle = "#000000";
+    ctx.fillStyle = s;
+    const first = ctx.fillStyle;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillStyle = s;
+    if (ctx.fillStyle !== first) return undefined;
+    ctx.clearRect(0, 0, 1, 1);
+    ctx.fillRect(0, 0, 1, 1);
+    const d = ctx.getImageData(0, 0, 1, 1).data;
+    return { r: d[0], g: d[1], b: d[2], a: d[3] / 255 };
+}
+const hexOf = (c: { r: number; g: number; b: number }) =>
+    (Math.round(c.r) << 16) | (Math.round(c.g) << 8) | Math.round(c.b);
+const rgbOf = (n: number) => ({ r: (n >> 16) & 0xff, g: (n >> 8) & 0xff, b: n & 0xff });
+/** `top` laid over `base` at `t` (0..1): an opaque colour that reads as `top` at that alpha. */
+const mixColour = (
+    base: { r: number; g: number; b: number },
+    top: { r: number; g: number; b: number },
+    t: number,
+) => ({
+    r: base.r + (top.r - base.r) * t,
+    g: base.g + (top.g - base.g) * t,
+    b: base.b + (top.b - base.b) * t,
+});
+
+/** The kernel view's colours as chili ships them, to put back when the parent stops theming. */
+const VISUAL_ORIGINAL = {
+    highlightEdgeColor: VisualConfig.highlightEdgeColor,
+    highlightFaceColor: VisualConfig.highlightFaceColor,
+    selectedEdgeColor: VisualConfig.selectedEdgeColor,
+    selectedFaceColor: VisualConfig.selectedFaceColor,
+    temporaryEdgeColor: VisualConfig.temporaryEdgeColor,
+    editVertexColor: VisualConfig.editVertexColor,
+    hintVertexColor: VisualConfig.hintVertexColor,
+    trackingVertexColor: VisualConfig.trackingVertexColor,
+    temporaryVertexColor: VisualConfig.temporaryVertexColor,
+};
+const HUE_MATERIALS = [
+    highlightVertexMaterial,
+    selectedVertexMaterial,
+    hilightEdgeMaterial,
+    hilightDashedEdgeMaterial,
+    selectedEdgeMaterial,
+    faceTransparentMaterial,
+];
+const MATERIAL_ORIGINAL = new Map<{ color: { getHex(): number; setHex(n: number): unknown } }, number>(
+    [...HUE_MATERIALS, selectedFaceColoredMaterial, highlightFaceMaterial].map((m) => [m, m.color.getHex()]),
+);
+
+/** The variables this runtime wrote over chili's, to remove exactly those again. */
+let themedVariables = new Set<string>();
+
+function resolvedThemeMode(): "light" | "dark" {
+    const m = Config.instance.themeMode;
+    if (m === "light" || m === "dark") return m;
+    return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+/**
+ * The kernel view in the host's colours: selection and hover in the CAD hue (edges solid; faces as the hue laid
+ * over the default face colour at 24 % / 14 % — chili REPLACES a whole body's face material on hover, so a truly
+ * translucent face material would make the body see-through rather than tinted), temporary edges in ink-2,
+ * default edges ink over ground at 34 %. A missing token puts chili's own colour back.
+ */
+function applyViewColours(valid: Partial<Record<TokenKey, string>>): void {
+    const hue = parseColour(valid.hue);
+    const ink = parseColour(valid.ink);
+    const ink2 = parseColour(valid.ink2);
+    const ground = parseColour(valid.ground);
+    const face = rgbOf(VisualConfig.defaultFaceColor);
+    if (hue) {
+        const h = hexOf(hue);
+        const selected = hexOf(mixColour(face, hue, 0.24));
+        const hover = hexOf(mixColour(face, hue, 0.14));
+        VisualConfig.selectedEdgeColor = h;
+        VisualConfig.highlightEdgeColor = h;
+        VisualConfig.selectedFaceColor = selected;
+        VisualConfig.highlightFaceColor = hover;
+        VisualConfig.editVertexColor = h;
+        VisualConfig.hintVertexColor = h;
+        VisualConfig.trackingVertexColor = h;
+        VisualConfig.temporaryVertexColor = h;
+        for (const m of HUE_MATERIALS) m.color.setHex(h);
+        selectedFaceColoredMaterial.color.setHex(selected);
+        highlightFaceMaterial.color.setHex(hover);
+    } else restoreHueColours();
+    VisualConfig.temporaryEdgeColor = ink2 ? hexOf(ink2) : VISUAL_ORIGINAL.temporaryEdgeColor;
+    if (ink && ground) VisualConfig.defaultEdgeColor = hexOf(mixColour(ground, ink, 0.34));
+    else VisualConfig.applyTheme(resolvedThemeMode());
+}
+function restoreHueColours(): void {
+    VisualConfig.selectedEdgeColor = VISUAL_ORIGINAL.selectedEdgeColor;
+    VisualConfig.highlightEdgeColor = VISUAL_ORIGINAL.highlightEdgeColor;
+    VisualConfig.selectedFaceColor = VISUAL_ORIGINAL.selectedFaceColor;
+    VisualConfig.highlightFaceColor = VISUAL_ORIGINAL.highlightFaceColor;
+    VisualConfig.editVertexColor = VISUAL_ORIGINAL.editVertexColor;
+    VisualConfig.hintVertexColor = VISUAL_ORIGINAL.hintVertexColor;
+    VisualConfig.trackingVertexColor = VISUAL_ORIGINAL.trackingVertexColor;
+    VisualConfig.temporaryVertexColor = VISUAL_ORIGINAL.temporaryVertexColor;
+    for (const [m, hex] of MATERIAL_ORIGINAL) m.color.setHex(hex);
+}
+
+/**
+ * F6: chili's iconfont draws its icons in blues, greens and reds that mean nothing here. Themed, every coloured fill
+ * of every icon symbol draws in ink-2 (`--foreground-secondary-color`), its opacity following how dark the original
+ * was so two-tone icons keep their shape; near-white details take the panel colour. The symbols are edited in
+ * place (every `<use>` follows), the originals stay in their `fill` attributes, so untheming removes only our style.
+ */
+function monochromeIcons(on: boolean, attempt = 0): void {
+    const fills = Array.from(document.querySelectorAll("symbol [fill]")) as SVGElement[];
+    if (on && fills.length === 0) {
+        // the iconfont is a script the main window loads; a theme can arrive before it ran
+        if (attempt < 40) setTimeout(() => monochromeIcons(themedVariables.size > 0, attempt + 1), 250);
+        return;
+    }
+    for (const el of fills) {
+        if (!on) {
+            if (el.dataset["esoulMono"] === undefined) continue;
+            el.style.removeProperty("fill");
+            el.style.removeProperty("fill-opacity");
+            delete el.dataset["esoulMono"];
+            continue;
+        }
+        if (el.dataset["esoulMono"] !== undefined) continue;
+        const c = parseColour(el.getAttribute("fill"));
+        if (!c || c.a === 0) continue;
+        const lum = (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255;
+        el.dataset["esoulMono"] = "1";
+        if (lum > 0.94) {
+            el.style.setProperty("fill", "var(--panel-background-color)");
+        } else {
+            el.style.setProperty("fill", "var(--foreground-secondary-color)");
+            const opacity = Math.max(0.3, Math.min(1, 1.3 * (1 - lum) + 0.1));
+            el.style.setProperty("fill-opacity", String(Math.round(opacity * 100) / 100));
+        }
+    }
+}
+
+function clearTokens(): void {
+    const root = document.documentElement;
+    for (const name of themedVariables) root.style.removeProperty(name);
+    themedVariables = new Set();
+    delete root.dataset["esoulThemed"];
+    restoreHueColours();
+    VisualConfig.temporaryEdgeColor = VISUAL_ORIGINAL.temporaryEdgeColor;
+    VisualConfig.applyTheme(resolvedThemeMode());
+    monochromeIcons(false);
+}
+
+/** Write the valid tokens over chili's variables; answers whether anything was themed. Unknown keys and values that
+ *  are not colours (shadow: any short string) are listed in `ignored`. */
+function applyTokens(tokens: Record<string, unknown>, ignored: string[]): boolean {
+    const valid: Partial<Record<TokenKey, string>> = {};
+    for (const [k, v] of Object.entries(tokens)) {
+        if (!(TOKEN_KEYS as readonly string[]).includes(k)) {
+            ignored.push(k);
+            continue;
+        }
+        const key = k as TokenKey;
+        const value = typeof v === "string" ? v.trim() : "";
+        const ok =
+            value.length > 0 &&
+            value.length <= 300 &&
+            !/[;{}]/.test(value) &&
+            (key === "shadow" || parseColour(value) !== undefined);
+        if (!ok) {
+            ignored.push(k);
+            continue;
+        }
+        valid[key] = value;
+    }
+    const next = new Map<string, string>();
+    for (const key of TOKEN_KEYS) {
+        const v = valid[key];
+        if (v === undefined) continue;
+        for (const name of TOKEN_VARIABLES[key]) next.set(name, v);
+    }
+    if (next.size === 0) {
+        clearTokens();
+        return false;
+    }
+    const root = document.documentElement;
+    for (const name of themedVariables) if (!next.has(name)) root.style.removeProperty(name);
+    // inline on <html>: beats both chili's `:root[theme]` palettes and esoul.html's own
+    for (const [name, v] of next) root.style.setProperty(name, v);
+    themedVariables = new Set(next.keys());
+    root.dataset["esoulThemed"] = "1";
+    applyViewColours(valid);
+    monochromeIcons(true);
+    return true;
+}
+
+/** F1 `esoul.theme { mode, tokens? }`: the mode as before; with `tokens`, the host's own colours inside. */
+function theme(args: Record<string, unknown>): string {
+    applyThemeMode(args["mode"]);
+    const raw = args["tokens"];
+    const ignored: string[] = [];
+    let themed = false;
+    if (raw && typeof raw === "object" && !Array.isArray(raw))
+        themed = applyTokens(raw as Record<string, unknown>, ignored);
+    else if (themedVariables.size > 0) clearTokens();
+    const view = app?.activeView;
+    if (view) {
+        view.document.visual.update();
+        view.update();
+    }
+    return JSON.stringify({
+        ok: true,
+        mode: Config.instance.themeMode,
+        themed,
+        ...(ignored.length > 0 ? { ignored } : {}),
+    });
+}
+
+/** F2: which chrome the parent asked for; undefined until it asks (then chili's UI is exactly runtime 39's). */
+let chromeMode: "view" | "model" | undefined;
+
+/** Name chili's chrome by structure (never by a loose class selector — lesson of the 300×150 viewport). */
+function markChrome(): void {
+    const parts = phoneParts();
+    if (!parts) return;
+    const ribbon = parts.root.children[0];
+    if (ribbon instanceof HTMLElement && ribbon.tagName === "CHILI-RIBBON") {
+        ribbon.dataset["esoulPart"] = "ribbon";
+        const title = ribbon.children[0];
+        if (title instanceof HTMLElement) title.dataset["esoulPart"] = "title";
+    }
+    parts.sidebar.dataset["esoulPart"] = "sidebar";
+    const bar = document.querySelector("chili-statusbar");
+    if (bar instanceof HTMLElement) bar.dataset["esoulPart"] = "statusbar";
+    // the display-mode label "[ Solid And Wireframe ]" (and its menu): the viewport's child whose text opens with "["
+    for (const view of Array.from(document.querySelectorAll("chili-uiview"))) {
+        for (const child of Array.from(view.children)) {
+            if (
+                child instanceof HTMLElement &&
+                child.tagName === "DIV" &&
+                /^\s*\[/.test(child.textContent ?? "")
+            )
+                child.dataset["esoulPart"] = "viewmode";
+        }
+    }
+    if (phoneUi) {
+        phoneUi.button.dataset["esoulPart"] = "drawer";
+        phoneUi.scrim.dataset["esoulPart"] = "scrim";
+    }
+}
+
+/** F2 `esoul.chrome { mode }`: the title row goes at every width; "view" also hides the editor and refuses edits. */
+function setChrome(args: Record<string, unknown>): string {
+    const mode = args["mode"];
+    if (mode !== "view" && mode !== "model") throw new Error('esoul.chrome: mode is "view" or "model"');
+    chromeMode = mode;
+    markChrome();
+    // a drawer left open on a phone closes before the editor disappears (its scrim would cover the view)
+    if (mode === "view" && phoneUi && phoneUi.scrim.style.display === "block") setDrawer(false);
+    document.documentElement.dataset["esoulChrome"] = mode;
+    settleView();
+    requestAnimationFrame(() => settleView());
+    return JSON.stringify({ ok: true, mode });
+}
+
+/** View refuses edits: the keys (Escape clears the selection and Tab cycles the hover — both kept) ... */
+window.addEventListener(
+    "keydown",
+    (e: KeyboardEvent) => {
+        if (chromeMode !== "view") return;
+        if (e.key === "Escape" || e.key === "Tab") return;
+        if (e.ctrlKey || e.metaKey) e.preventDefault(); // no browser Save/Print standing in for the refused command
+        e.stopImmediatePropagation();
+    },
+    true,
+);
+/** ... and every command a click could still reach (the ribbon is hidden; this is the wall behind it). */
+const originalPub = PubSub.default.pub.bind(PubSub.default);
+PubSub.default.pub = ((event: string, ...rest: unknown[]) => {
+    if (chromeMode === "view" && event === "executeCommand" && driving === 0) {
+        Logger.info(`esoul: "${String(rest[0])}" refused in View`);
+        return;
+    }
+    (originalPub as (e: string, ...a: unknown[]) => void)(event, ...rest);
+}) as typeof PubSub.default.pub;
+
+const CHROME_CSS = `
+html[data-esoul-chrome] [data-esoul-part="title"] { display: none !important; }
+html[data-esoul-chrome="view"] [data-esoul-part="ribbon"],
+html[data-esoul-chrome="view"] [data-esoul-part="sidebar"],
+html[data-esoul-chrome="view"] [data-esoul-part="statusbar"],
+html[data-esoul-chrome="view"] [data-esoul-part="viewmode"],
+html[data-esoul-chrome="view"] [data-esoul-part="drawer"],
+html[data-esoul-chrome="view"] [data-esoul-part="scrim"] { display: none !important; }
+html[data-esoul-themed] [data-esoul-part="scrim"] { background: var(--backdrop-color) !important; }
+html[data-esoul-themed] [data-esoul-part="drawer"] { box-shadow: var(--panel-shadow) !important; }
+html[data-esoul-themed], html[data-esoul-themed] body {
+    font-family: "Geist", "Geist Sans", system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif !important;
+}
+html[data-esoul-themed] body { font-size: 13px; }
+`;
+{
+    const style = document.createElement("style");
+    style.dataset["esoul"] = "runtime-40";
+    style.textContent = CHROME_CSS;
+    document.head.appendChild(style);
+}
+
+// F4 — selection both ways. In: esoul.select. Out: the person's selection, once the parent opted in.
+/** True while esoul.select sets the selection: the parent's own choice is not echoed back to it. */
+let selecting = 0;
+let lastPostedSelection: string[] = [];
+const watchedDocuments = new WeakSet<IDocument>();
+
+function postSelection(ids: string[]): void {
+    if (!parentAcceptsSelection) return;
+    if (ids.length === lastPostedSelection.length && ids.every((x, i) => x === lastPostedSelection[i]))
+        return;
+    lastPostedSelection = ids;
+    post({ type: "selection", nodes: ids });
+}
+
+/** Every document the runtime opens reports its selection changes; a NEW document starts with nothing selected. */
+function watchSelection(doc: IDocument): void {
+    if (watchedDocuments.has(doc)) return;
+    watchedDocuments.add(doc);
+    doc.selection.onNodeChanged.sub((nodes: INode[]) => {
+        if (driving > 0 || selecting > 0) return;
+        if (app?.activeView?.document !== doc) return;
+        postSelection(nodes.map((n) => n.id));
+    });
+    if (lastPostedSelection.length > 0) postSelection([]);
+}
+
+/** `esoul.select { nodes }`: select these bodies ([] clears); answers the ids that were found. */
+function selectNodes(args: Record<string, unknown>): string {
+    const raw = args["nodes"];
+    if (!Array.isArray(raw)) throw new Error("esoul.select needs nodes: [node ids] ([] clears)");
+    const doc = activeDocument();
+    const found: INode[] = [];
+    for (const id of raw.map(String)) {
+        const n = findNode(doc, id);
+        if (n && !found.includes(n)) found.push(n);
+    }
+    selecting++;
+    try {
+        if (found.length === 0) doc.selection.clearSelection();
+        else doc.selection.setSelectedNodes(found, false);
+    } finally {
+        selecting--;
+    }
+    const ids = found.map((n) => n.id);
+    // the parent knows this selection now: a person's click that lands on the same set is not news
+    lastPostedSelection = ids;
+    app?.activeView?.update();
+    return JSON.stringify({ ok: true, nodes: ids });
+}
+
+// F5 — visibility in the VIEW only: the visual is shown or hidden, the node's own `visible` (which the model stores,
+// and a change of which would be recorded as a hand edit) is never touched.
+const hiddenNodes = new Set<string>();
+
+function displayTargets(doc: IDocument, node: INode): INode[] {
+    if (doc.visual.context.getVisual(node)) return [node];
+    // a folder (sub-assembly) has no drawing of its own: its drawn descendants
+    return doc.modelManager.findNodes((n) => {
+        for (let p = n.parent; p !== undefined; p = p.parent) if (p === node) return true;
+        return false;
+    });
+}
+function showOrHide(doc: IDocument, node: INode, visible: boolean): void {
+    for (const t of displayTargets(doc, node)) {
+        const show = visible && t.visible && t.parentVisible && !(t !== node && hiddenNodes.has(t.id));
+        doc.visual.context.setVisible(t, show);
+    }
+}
+/** A rebuild draws every body afresh: the bodies the parent hid stay hidden. */
+function reapplyHidden(doc: IDocument): void {
+    for (const id of hiddenNodes) {
+        const n = findNode(doc, id);
+        if (n) showOrHide(doc, n, false);
+    }
+}
+
+/** `esoul.visible { node, visible }`: show or hide one body in the view (display only, never an edit). */
+function setNodeVisible(args: Record<string, unknown>): string {
+    const id = args["node"];
+    const visible = args["visible"];
+    if (typeof id !== "string" || typeof visible !== "boolean")
+        throw new Error("esoul.visible needs node: <node id> and visible: true | false");
+    const doc = activeDocument();
+    const node = findNode(doc, id);
+    if (!node) throw new Error(`no node "${id}" in the document`);
+    if (visible) hiddenNodes.delete(id);
+    else hiddenNodes.add(id);
+    showOrHide(doc, node, visible);
+    app?.activeView?.update();
+    return JSON.stringify({ ok: true, node: id, visible });
+}
+
 async function dispatch(method: string, args: Record<string, unknown>): Promise<string | ToolResult> {
     switch (method) {
         case "esoul.ping":
@@ -1452,11 +1944,18 @@ async function dispatch(method: string, args: Record<string, unknown>): Promise<
         case "esoul.snapshot":
             return snapshot(args as { shapes?: boolean; chunked?: boolean; chunkBytes?: number });
         case "esoul.accept":
-            parentAcceptsDelta = !!(args as { delta?: unknown })["delta"];
-            return JSON.stringify({ ok: true, delta: parentAcceptsDelta });
+            // Each flag changes only when its key is present (runtime 40): `{ selection:true }` must not turn deltas off.
+            if ("delta" in args) parentAcceptsDelta = !!args["delta"];
+            if ("selection" in args) parentAcceptsSelection = !!args["selection"];
+            return JSON.stringify({ ok: true, delta: parentAcceptsDelta, selection: parentAcceptsSelection });
         case "esoul.theme":
-            applyThemeMode(args["mode"]);
-            return JSON.stringify({ ok: true, mode: Config.instance.themeMode });
+            return theme(args);
+        case "esoul.chrome":
+            return setChrome(args);
+        case "esoul.select":
+            return selectNodes(args);
+        case "esoul.visible":
+            return setNodeVisible(args);
         case "esoul.bodies":
             return JSON.stringify({ bodies: await describeBodies(activeDocument()) });
         case "esoul.describe":
@@ -1784,6 +2283,8 @@ function phoneLayout(attempt = 0): void {
             touchAction: "manipulation",
         });
         close.addEventListener("click", () => setDrawer(false));
+        button.dataset["esoulPart"] = "drawer";
+        scrim.dataset["esoulPart"] = "scrim";
         viewport.append(button);
         content.append(scrim);
         sidebar.prepend(close);
@@ -1845,6 +2346,7 @@ function phoneLayout(attempt = 0): void {
         phoneUi.scrim.style.display = "none";
         phoneUi.button.style.display = "none";
     }
+    if (chromeMode) markChrome();
 }
 
 function tidyStatusBar(attempt = 0): void {
