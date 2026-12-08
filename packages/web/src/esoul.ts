@@ -1792,7 +1792,9 @@ window.addEventListener(
     (e: KeyboardEvent) => {
         if (chromeMode !== "view") return;
         if (e.key === "Escape" || e.key === "Tab") return;
-        if (e.ctrlKey || e.metaKey) e.preventDefault(); // no browser Save/Print standing in for the refused command
+        // No browser Save / Print standing in for a refused command; every other browser key (zoom, find, reload) is the
+        // person's and still works.
+        if ((e.ctrlKey || e.metaKey) && /^[spzy]$/i.test(e.key)) e.preventDefault();
         e.stopImmediatePropagation();
     },
     true,
