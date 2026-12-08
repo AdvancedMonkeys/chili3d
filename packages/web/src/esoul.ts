@@ -59,7 +59,7 @@ import { Loading } from "./loading";
 
 const TAG = "esoulCad";
 const VERSION = 1;
-const RUNTIME_VERSION = "chili3d-0.7.1+esoul.40";
+const RUNTIME_VERSION = "chili3d-0.7.1+esoul.41";
 const EDIT_DEBOUNCE_MS = 1200;
 
 const params = new URLSearchParams(window.location.search);
@@ -544,51 +544,67 @@ function isParametricBody(n: INode): boolean {
     return "featuresJson" in (n as object) && !isConsumedTool(n);
 }
 
-/** The feature lists of every parametric body in the document, as `run_parametric`'s `features` op reports them. */
-async function describeBodies(doc: IDocument): Promise<unknown[]> {
-    const bodies = doc.modelManager.findNodes(isParametricBody);
-    if (bodies.length === 0) return [];
-    const r = await callTool("run_parametric", {
-        ops: bodies.map((b, i) => ({ op: "features", id: `f${i}`, body: b.id })),
-    });
-    const parsed = JSON.parse(typeof r === "string" ? r : r.content) as {
-        bodies?: unknown[];
-        results?: Record<string, unknown>;
-        error?: string;
-    };
-    if (parsed.error) throw new Error(parsed.error);
-    // A `features` op READS a body and so never lists it among the bodies the program touched: the
-    // list is built from the per-body results (esoul.bodies used to answer [] for every document).
-    const reported = bodies.map((b, i) => ({
-        nodeId: b.id,
-        name: b.name,
-        features: (parsed.results?.[`f${i}`] as unknown[] | undefined) ?? [],
-    }));
-    return withExtents(doc, reported);
+/**
+ * A solid made outside the parametric program: a box, sphere or prism drawn in chili's editor, an imported part, a
+ * node a snapshot brought back as a finished shape. It has no feature list, but it is a part of the model all the
+ * same (runtime 40: esoul.bodies listed parametric bodies only, so a hand-drawn model read as one part or none).
+ * A sketch (a face or wire, no volume), a folder (no shape) and a consumed boolean tool are not parts.
+ */
+function isPlainSolid(n: INode): boolean {
+    if ("featuresJson" in (n as object) || isConsumedTool(n)) return false;
+    const sn = n as { shape?: { isOk: boolean; value: IShape } };
+    if (!sn.shape?.isOk) return false;
+    try {
+        return sn.shape.value.volume() > 1e-9;
+    } catch {
+        return false;
+    }
 }
+/** A part of the model: a parametric body or a plain solid. */
+const isPart = (n: INode) => isParametricBody(n) || isPlainSolid(n);
 
-/** Where each reported body IS (world space) and how big: an agent reads this from the fold, no kernel round trip. */
-/** The parametric bodies among these node ids, described as a replay reports them. */
-async function describeNodes(doc: IDocument, ids: string[]): Promise<unknown[]> {
-    const bodies = ids
-        .map((id) => findNode(doc, id))
-        .filter((n): n is INode => !!n && isParametricBody(n) && !isConsumedTool(n));
-    if (bodies.length === 0) return [];
-    const r = await callTool("run_parametric", {
-        ops: bodies.map((b, i) => ({ op: "features", id: `f${i}`, body: b.id })),
-    });
-    const parsed = JSON.parse(typeof r === "string" ? r : r.content) as {
-        results?: Record<string, unknown>;
-        error?: string;
-    };
-    if (parsed.error) throw new Error(parsed.error);
+/** These parts as a replay reports them: a parametric body with the feature list `run_parametric`'s `features` op
+ *  reads, a plain solid with none; each with where it is and how big (world space). */
+async function describeParts(doc: IDocument, parts: INode[]): Promise<unknown[]> {
+    if (parts.length === 0) return [];
+    const parametric = parts.filter(isParametricBody);
+    let results: Record<string, unknown> = {};
+    if (parametric.length > 0) {
+        const r = await callTool("run_parametric", {
+            ops: parametric.map((b, i) => ({ op: "features", id: `f${i}`, body: b.id })),
+        });
+        const parsed = JSON.parse(typeof r === "string" ? r : r.content) as {
+            results?: Record<string, unknown>;
+            error?: string;
+        };
+        if (parsed.error) throw new Error(parsed.error);
+        // A `features` op READS a body and so never lists it among the bodies the program touched: the list is built
+        // from the per-body results (esoul.bodies used to answer [] for every document).
+        results = parsed.results ?? {};
+    }
     return withExtents(
         doc,
-        bodies.map((b, i) => ({
-            nodeId: b.id,
-            name: b.name,
-            features: (parsed.results?.[`f${i}`] as unknown[] | undefined) ?? [],
-        })),
+        parts.map((b) => {
+            const i = parametric.indexOf(b);
+            return {
+                nodeId: b.id,
+                name: b.name,
+                features: i >= 0 ? ((results[`f${i}`] as unknown[] | undefined) ?? []) : [],
+            };
+        }),
+    );
+}
+
+/** Every part of the document, in its tree order. */
+async function describeBodies(doc: IDocument): Promise<unknown[]> {
+    return describeParts(doc, doc.modelManager.findNodes(isPart));
+}
+
+/** The parts among these node ids, described as a replay reports them. */
+async function describeNodes(doc: IDocument, ids: string[]): Promise<unknown[]> {
+    return describeParts(
+        doc,
+        ids.map((id) => findNode(doc, id)).filter((n): n is INode => !!n && isPart(n)),
     );
 }
 

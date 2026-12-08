@@ -2192,6 +2192,46 @@ const tests = {
         log.note("bbox { min, max } + volume on the program, bodies, delta, snapshot and applyStep paths");
         return log.ok();
     },
+    // E15 — every part is a part (runtime 40): esoul.bodies lists a solid made outside the parametric program (a box as
+    //       chili's editor or run_program makes it) beside a parametric body, with its extents and no features; never
+    //       a sketch; and both still after the model comes back from a shapes snapshot (the app's geometry cache).
+    //       Before, the list held parametric bodies only, so a hand-drawn model read as one part or none.
+    async E15(log) {
+        const r = await replay([{ id: "pp", ops: box("box", "Plate", 0, 0, 40, 30, 0, 5) }]);
+        if (r.failed.length) return log.fail(r.failed[0].error);
+        const made = await rpc("run_program", {
+            ops: [
+                { method: "box", args: { plane: "XY", dx: 10, dy: 20, dz: 6 }, id: "hb", name: "Hand box" },
+            ],
+        });
+        if (!made.ok) return log.fail(`run_program box: ${made.error}`);
+        const list = async () => JSON.parse(content(await rpc("esoul.bodies", {}))).bodies;
+        const check = (bodies, where) => {
+            const plate = bodies.find((b) => b.nodeId === "pp:box");
+            const hand = bodies.find((b) => b.name === "Hand box");
+            if (!plate)
+                return `${where}: the parametric plate is missing (${bodies.map((b) => b.name).join(", ")})`;
+            if (!hand)
+                return `${where}: the hand-made box is missing (${bodies.map((b) => b.name).join(", ")})`;
+            if (!near(hand.volume, 1200, 0.5)) return `${where}: hand box volume ${hand.volume}`;
+            if (!hand.bbox?.max || !near(hand.bbox.max.z - hand.bbox.min.z, 6))
+                return `${where}: hand box bbox ${JSON.stringify(hand.bbox)}`;
+            if (hand.features?.length) return `${where}: a plain solid reported features`;
+            if (!plate.features?.length) return `${where}: the plate lost its features`;
+            if (bodies.some((b) => /^sketch/i.test(b.name ?? "") || !(b.volume > 0)))
+                return `${where}: a sketch or an empty node is listed`;
+            return null;
+        };
+        const live = check(await list(), "esoul.bodies");
+        if (live) return log.fail(live);
+        const full = JSON.parse(content(await rpc("esoul.snapshot", { shapes: true })));
+        const back = await replay([{ id: "c", kind: "edit", serialized: full.serialized }]);
+        if (back.failed.length) return log.fail(`loading the cache: ${back.failed[0].error}`);
+        const cached = check(await list(), "after a shapes snapshot");
+        if (cached) return log.fail(cached);
+        log.note("a parametric body and a plain solid, listed live and after the geometry cache; no sketch");
+        return log.ok();
+    },
 };
 
 const results = [];
