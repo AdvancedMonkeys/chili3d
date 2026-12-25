@@ -1242,6 +1242,140 @@ const tests = {
             return log.fail("an opaque part keeps its own colour and is not blended");
         return log.ok();
     },
+    // U4 — a reference SURFACE (runtime 43): a face from a scan comes in as IGES, a sheet with no volume. Measuring a
+    // solid against it answers the distance alone: interference is a shared volume, and the boolean that looked for one
+    // cost 69 s for a spectacle front against a spline face, past what a server build waits for one answer.
+    async U4(log) {
+        const iges = (z) => {
+            const pack = (items, width) => {
+                const lines = [];
+                let cur = "";
+                items.forEach((it, k) => {
+                    const tok = it + (k < items.length - 1 ? "," : ";");
+                    if (cur.length + tok.length > width) {
+                        lines.push(cur);
+                        cur = "";
+                    }
+                    cur += tok;
+                });
+                lines.push(cur);
+                return lines;
+            };
+            const H = (t) => `${t.length}H${t}`;
+            const G = pack(
+                [
+                    "1H,",
+                    "1H;",
+                    H("sheet"),
+                    H("sheet.igs"),
+                    H("test"),
+                    H("test"),
+                    "32",
+                    "38",
+                    "6",
+                    "308",
+                    "15",
+                    H("sheet"),
+                ]
+                    .concat([
+                        "1.",
+                        "2",
+                        "2HMM",
+                        "1",
+                        "0.01",
+                        H("20261225.000000"),
+                        "0.001",
+                        "1000.",
+                        H("test"),
+                        H("test"),
+                    ])
+                    .concat(["11", "0", H("20261225.000000")]),
+                72,
+            );
+            const pts = [
+                [-40, -30],
+                [40, -30],
+                [-40, 30],
+                [40, 30],
+            ].flatMap(([x, y]) => [`${x}.`, `${y}.`, `${z}.`]);
+            const P = pack(
+                [
+                    "128",
+                    "1",
+                    "1",
+                    "1",
+                    "1",
+                    "0",
+                    "0",
+                    "1",
+                    "0",
+                    "0",
+                    "0.",
+                    "0.",
+                    "1.",
+                    "1.",
+                    "0.",
+                    "0.",
+                    "1.",
+                    "1.",
+                ].concat(["1.", "1.", "1.", "1."], pts, ["0.", "1.", "0.", "1."]),
+                64,
+            );
+            const f8 = (...v) => v.map((x) => String(x).padStart(8)).join("");
+            const out = [`${"A plane patch as one B-spline surface, mm".padEnd(72)}S${"1".padStart(7)}`];
+            G.forEach((l, i) => out.push(`${l.padEnd(72)}G${String(i + 1).padStart(7)}`));
+            out.push(`${f8(128, 1, 0, 0, 0, 0, 0, 0, "00000000")}D${"1".padStart(7)}`);
+            out.push(`${f8(128, 0, 0, P.length, 0, "", "", "SHEET", 0)}D${"2".padStart(7)}`);
+            P.forEach((l, i) => out.push(`${l.padEnd(64)} ${"1".padStart(7)}P${String(i + 1).padStart(7)}`));
+            const t = `S${"1".padStart(7)}G${String(G.length).padStart(7)}D${"2".padStart(7)}P${String(P.length).padStart(7)}`;
+            out.push(`${t.padEnd(72)}T${"1".padStart(7)}`);
+            return `${out.join("\n")}\n`;
+        };
+        const r = await replay([
+            {
+                id: "s",
+                ops: [
+                    {
+                        op: "import",
+                        id: "skin",
+                        name: "Skin (reference)",
+                        format: ".iges",
+                        base64: Buffer.from(iges(-5)).toString("base64"),
+                    },
+                ],
+            },
+            {
+                id: "b",
+                ops: box("lens", "Lens", -10, -10, 10, 10, 0, 2).concat(
+                    box("rim", "Rim", 5, -10, 25, 10, 1, 4),
+                ),
+            },
+        ]);
+        if (r.failed.length) return log.fail(`the surface did not come in: ${r.failed[0].error}`);
+        const t0 = Date.now();
+        const m = JSON.parse(
+            content(
+                await rpc("esoul.measure", {
+                    pairs: [
+                        ["s:skin", "b:lens"],
+                        ["b:lens", "b:rim"],
+                    ],
+                }),
+            ),
+        ).pairs;
+        log.note(
+            `surface to solid: ${JSON.stringify(m[0])}; solid to solid: ${JSON.stringify(m[1])} (${Date.now() - t0} ms)`,
+        );
+        if (!near(m[0].distance, 5, 0.01))
+            return log.fail(`the lens stands 5 mm off the skin, measured ${m[0].distance}`);
+        if (m[0].interference !== null || m[0].surface !== true)
+            return log.fail("a surface pair must answer interference null and say it is a surface");
+        if (m[1].surface !== undefined || !(m[1].interference > 0))
+            return log.fail(
+                `two solids that overlap still answer their shared volume, got ${m[1].interference}`,
+            );
+        return log.ok();
+    },
     // E1 — esoul.explode: a VIEW-ONLY explode moves each part's drawn body by factor × k and leaves the model alone.
     async E1(log) {
         const parts = [

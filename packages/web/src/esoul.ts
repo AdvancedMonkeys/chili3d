@@ -59,7 +59,7 @@ import { Loading } from "./loading";
 
 const TAG = "esoulCad";
 const VERSION = 1;
-const RUNTIME_VERSION = "chili3d-0.7.1+esoul.42";
+const RUNTIME_VERSION = "chili3d-0.7.1+esoul.43";
 const EDIT_DEBOUNCE_MS = 1200;
 
 const params = new URLSearchParams(window.location.search);
@@ -706,6 +706,14 @@ function explodeView(args: { factor?: number; parts?: { node: string; k?: number
     return JSON.stringify({ factor, moved });
 }
 
+/** A body with no volume of its own: a face or a shell (an imported reference surface), never a solid. */
+function isSurfaceOnly(shape: IShape): boolean {
+    if (shape.shapeType === ShapeTypes.solid || shape.shapeType === ShapeTypes.compoundSolid) return false;
+    const solids = shape.findSubShapes(ShapeTypes.solid);
+    for (const s of solids) (s as { dispose?: () => void }).dispose?.();
+    return solids.length === 0;
+}
+
 /** Read-only measurement: never creates, consumes or moves a node (run_program's boolean methods do all three). */
 function measure(args: { nodes?: string[]; pairs?: [string, string][] }): string {
     const doc = activeDocument();
@@ -724,6 +732,13 @@ function measure(args: { nodes?: string[]; pairs?: [string, string][] }): string
         if (!a || !b) return { a: aId, b: bId, error: "a node without a shape" };
         try {
             const distance = a.shape.extremaDistance(b.shape);
+            // Interference is a shared VOLUME, so it exists only between two solids. Against a surface (an imported
+            // reference: a scanned face, a datum sheet) the boolean answers a number that means nothing (a negative
+            // "volume") and is most of the time: 69 s for a spectacle front against a 67 x 77 spline face
+            // (2026-12-25), past the 60 s a server build waits for one answer. A surface pair answers the distance
+            // alone, and says so: 0 there means the body touches or crosses the surface.
+            if (isSurfaceOnly(a.shape) || isSurfaceOnly(b.shape))
+                return { a: aId, b: bId, distance: r3(distance), interference: null, surface: true };
             const common = shapeFactory.booleanCommon([a.shape.clone()], [b.shape.clone()]);
             let interference: number | null = null;
             if (common.isOk) {
