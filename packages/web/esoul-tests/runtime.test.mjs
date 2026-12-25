@@ -1189,6 +1189,59 @@ const tests = {
         if (!bin.fileName.endsWith(".stl")) return log.fail("a binary STL still ends in .stl");
         return log.ok();
     },
+    // U3 — a GLB export (runtime 42) keeps what OBJ, STL and PLY drop: each part's NAME, its node id, its colour and
+    // opacity. Parts stay in the model's millimetres (+Z up); the root node converts to glTF's metres and +Y up.
+    async U3(log) {
+        const styled = (ops, style) => ops.map((o) => (o.op === "extrude" ? { ...o, ...style } : o));
+        const r = await replay([
+            {
+                id: "g",
+                ops: [
+                    ...styled(box("front", "front (acetate)", -30, -20, 30, 20, 0, 4), { color: "#0a8f8f" }),
+                    ...styled(box("lens", "lens L", -20, -10, 20, 10, 6, 2), {
+                        color: "#402010",
+                        opacity: 0.5,
+                    }),
+                ],
+            },
+        ]);
+        if (r.failed.length) return log.fail(r.failed[0].error);
+        const ex = JSON.parse(
+            content(await rpc("esoul.export", { format: ".glb", ids: ["g:front", "g:lens"], name: "frame" })),
+        );
+        if (ex.fileName !== "frame.glb") return log.fail(`the file is named frame.glb: got ${ex.fileName}`);
+        const glb = Buffer.from(ex.base64, "base64");
+        if (glb.length !== ex.bytes || glb.toString("latin1", 0, 4) !== "glTF")
+            return log.fail("the export is not a binary glTF of the stated size");
+        fs.writeFileSync(path.join(OUT, "U3-frame.glb"), glb);
+        const gltf = JSON.parse(glb.toString("utf8", 20, 20 + glb.readUInt32LE(12)));
+        const node = (name) => gltf.nodes.find((n) => n.name === name);
+        const root = node("model");
+        if (!root || !root.scale?.every((v) => near(v, 0.001)) || root.extras?.units !== "mm")
+            return log.fail("the root node converts millimetres to metres and says so");
+        const front = node("front (acetate)");
+        const lens = node("lens L");
+        if (!front || !lens)
+            return log.fail(`each part is a node under its own name: got ${gltf.nodes.map((n) => n.name)}`);
+        if (front.extras?.id !== "g:front" || lens.extras?.id !== "g:lens")
+            return log.fail("each part carries its node id in extras.id");
+        const prim = (n) => gltf.meshes[n.mesh].primitives[0];
+        const mat = (n) => gltf.materials[prim(n).material];
+        const box3 = gltf.accessors[prim(front).attributes.POSITION];
+        log.note(
+            `front: x ${box3.min[0]}..${box3.max[0]}, z ${box3.min[2]}..${box3.max[2]} (mm, as modelled)`,
+        );
+        if (!near(box3.min[0], -30) || !near(box3.max[0], 30) || !near(box3.max[2], 4))
+            return log.fail("a part's geometry is written in the model's millimetres, +Z up");
+        const [cr, cg, cb, ca] = mat(lens).pbrMetallicRoughness.baseColorFactor;
+        log.note(`lens: rgba ${[cr, cg, cb, ca].map((v) => v.toFixed(3))}, ${mat(lens).alphaMode}`);
+        if (!near(ca, 0.5) || mat(lens).alphaMode !== "BLEND" || !(cr > cg && cg > cb))
+            return log.fail("a part's colour and opacity travel as its material");
+        const [fr, fg] = mat(front).pbrMetallicRoughness.baseColorFactor;
+        if (!(fg > fr) || mat(front).alphaMode)
+            return log.fail("an opaque part keeps its own colour and is not blended");
+        return log.ok();
+    },
     // E1 — esoul.explode: a VIEW-ONLY explode moves each part's drawn body by factor × k and leaves the model alone.
     async E1(log) {
         const parts = [

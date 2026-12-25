@@ -20,7 +20,7 @@ export class DefaultDataExchange implements IDataExchange {
     }
 
     exportFormats(): string[] {
-        return [".step", ".iges", ".brep", ".stl", ".stl binary", ".ply", ".ply binary", ".obj"];
+        return [".step", ".iges", ".brep", ".stl", ".stl binary", ".ply", ".ply binary", ".obj", ".glb"];
     }
 
     async import(document: IDocument, files: FileList | File[]): Promise<void> {
@@ -96,6 +96,9 @@ export class DefaultDataExchange implements IDataExchange {
             shapeResult = document.visual.meshExporter.exportToPly(nodes, false);
         } else if (type === ".obj") {
             shapeResult = document.visual.meshExporter.exportToObj(nodes);
+        } else if (type === ".glb") {
+            // The one mesh format that keeps each part's name, colour and opacity.
+            shapeResult = await document.visual.meshExporter.exportToGlb(nodes);
         } else {
             const shapes = this.getExportShapes(nodes);
             if (!shapes.length) return undefined;

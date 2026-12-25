@@ -54,6 +54,7 @@ describe("DefaultDataExchange", () => {
             expect(formats).toContain(".ply");
             expect(formats).toContain(".ply binary");
             expect(formats).toContain(".obj");
+            expect(formats).toContain(".glb");
         });
 
         test("should return an array of strings", () => {
@@ -331,6 +332,22 @@ describe("DefaultDataExchange", () => {
             expect(result).toEqual(["ply-data"]);
             expect(exportToPly).toHaveBeenCalledTimes(1);
             expect(exportToPly).toHaveBeenCalledWith([node], false);
+            expect(exportToObj).not.toHaveBeenCalled();
+        });
+
+        test("should route .glb to meshExporter.exportToGlb", async () => {
+            const { doc, exportToPly, exportToObj } = createDocWithMeshExporter();
+            const glb = new Uint8Array([0x67, 0x6c, 0x54, 0x46]).buffer;
+            const exportToGlb = rs.fn(async (_nodes: VisualNode[]) => Result.ok(glb) as Result<BlobPart>);
+            Object.assign(doc.visual.meshExporter, { exportToGlb });
+            const { node } = createShapeNode(doc, "glb-node");
+
+            const result = await exchange.export(".glb", [node]);
+
+            expect(result).toEqual([glb]);
+            expect(exportToGlb).toHaveBeenCalledTimes(1);
+            expect(exportToGlb).toHaveBeenCalledWith([node]);
+            expect(exportToPly).not.toHaveBeenCalled();
             expect(exportToObj).not.toHaveBeenCalled();
         });
 

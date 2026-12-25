@@ -2,7 +2,7 @@
 // See LICENSE file in the project root for full license information.
 
 import type { VisualNode } from "@chili3d/core";
-import { BufferAttribute, BufferGeometry, Group, Mesh, MeshBasicMaterial } from "three";
+import { BufferAttribute, BufferGeometry, Group, Mesh, MeshBasicMaterial, MeshLambertMaterial } from "three";
 import { ThreeMeshExporter } from "../src/meshExporter";
 import { createThreeMockVisualContext } from "./mocks";
 
@@ -115,6 +115,73 @@ describe("ThreeMeshExporter", () => {
         expect(stl).toContain("vertex 0 0 0");
         expect(stl).toContain("vertex 2 0 0");
         expect(stl).toContain("vertex 0 2 0");
+    });
+
+    /** The JSON chunk of a binary glTF: 12 bytes of header, then a chunk of length + type + JSON. */
+    function glbJson(glb: ArrayBuffer) {
+        const view = new DataView(glb);
+        expect(view.getUint32(0, true)).toBe(0x46546c67); // "glTF"
+        const length = view.getUint32(12, true);
+        expect(view.getUint32(16, true)).toBe(0x4e4f534a); // "JSON"
+        return JSON.parse(new TextDecoder().decode(new Uint8Array(glb, 20, length)));
+    }
+
+    test("exportToGlb keeps each part's name, id, colour and opacity, and converts units at the root", async () => {
+        const part = (id: string, name: string, color: number, opacity: number, x: number) => {
+            const node = { id, name } as unknown as VisualNode;
+            const geo = new BufferGeometry();
+            geo.setAttribute(
+                "position",
+                new BufferAttribute(new Float32Array([0, 0, 0, 2, 0, 0, 0, 2, 0]), 3),
+            );
+            const mesh = new Mesh(geo, new MeshLambertMaterial({ color, opacity, transparent: opacity < 1 }));
+            meshesToDispose.push(mesh);
+            const drawn = new Group() as Group & { node: VisualNode };
+            drawn.node = node;
+            drawn.position.x = x;
+            drawn.add(mesh);
+            return { node, drawn };
+        };
+        const front = part("s1:front", "front (acetate)", 0x008080, 1, 0);
+        const lens = part("s1:lens", "lens L", 0x402010, 0.5, 60);
+        const visualMap = new Map<VisualNode, Mesh>([
+            [front.node, front.drawn as unknown as Mesh],
+            [lens.node, lens.drawn as unknown as Mesh],
+        ]);
+        const exporter = new ThreeMeshExporter(createThreeMockVisualContext(visualMap));
+
+        const result = await exporter.exportToGlb([front.node, lens.node]);
+
+        expect(result.isOk).toBe(true);
+        const gltf = glbJson(result.unchecked() as ArrayBuffer);
+        const root = gltf.nodes.find((n: { name?: string }) => n.name === "model");
+        expect(root.scale).toEqual([0.001, 0.001, 0.001]);
+        expect(root.extras.units).toBe("mm");
+        const named = (name: string) => gltf.nodes.find((n: { name?: string }) => n.name === name);
+        expect(named("front (acetate)").extras.id).toBe("s1:front");
+        expect(named("lens L").extras.id).toBe("s1:lens");
+        // the drawn object's own placement is kept on the part, in the model's millimetres
+        expect(named("lens L").translation).toEqual([60, 0, 0]);
+        const materialOf = (name: string) =>
+            gltf.materials[gltf.meshes[named(name).mesh].primitives[0].material];
+        const [r, g, b, a] = materialOf("lens L").pbrMetallicRoughness.baseColorFactor;
+        expect(a).toBeCloseTo(0.5, 5);
+        expect(r).toBeGreaterThan(g);
+        expect(g).toBeGreaterThan(b);
+        expect(materialOf("lens L").alphaMode).toBe("BLEND");
+        expect(materialOf("front (acetate)").alphaMode).toBeUndefined();
+    });
+
+    test("exportToGlb names a part by the node asked for when the drawn object carries none", async () => {
+        const { mockNode, exporter } = createTriangleContext([0, 0, 0, 2, 0, 0, 0, 2, 0]);
+        (mockNode as unknown as { name: string }).name = "bracket";
+
+        const result = await exporter.exportToGlb([mockNode]);
+
+        expect(result.isOk).toBe(true);
+        const gltf = glbJson(result.unchecked() as ArrayBuffer);
+        const part = gltf.nodes.find((n: { name?: string }) => n.name === "bracket");
+        expect(part.extras.id).toBe("test-node-triangle");
     });
 
     test("exportToPly returns err when indices are not divisible by 3", () => {
