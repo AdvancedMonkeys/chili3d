@@ -14,7 +14,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { FolderNode, type IEdge, type IFace, ShapeTypes, Transaction } from "@chili3d/core";
 import { createMockApplication, createMockVisualWithDocument, TestDocument } from "@chili3d/core/test-utils";
-import { initWasm, ShapeFactory } from "@chili3d/wasm";
+import { initWasm, OccShapeConverter, ShapeFactory } from "@chili3d/wasm";
 import { ParametricBodyNode } from "../../src/parametricBodyNode";
 import { type ParametricOp, runParametricProgram } from "../../src/program/parametricProgram";
 import { SketchNode } from "../../src/sketch/sketchNode";
@@ -28,6 +28,12 @@ beforeAll(async () => {
     await initWasm({ wasmBinary: WASM_BINARY });
     Object.defineProperty(globalThis, "shapeFactory", {
         value: new ShapeFactory(),
+        writable: true,
+        configurable: true,
+    });
+    // a loft keeps its body as BRep text, like an import
+    Object.defineProperty(globalThis, "shapeConverter", {
+        value: new OccShapeConverter(),
         writable: true,
         configurable: true,
     });
@@ -351,6 +357,92 @@ describe("constraints", () => {
         ]);
         expect(message).toContain("unknown constraint kind");
         expect(message).toContain("P2PCoincident");
+    });
+});
+
+describe("loft", () => {
+    const rect = (w: number, h: number) => [
+        { type: "line" as const, params: [-w / 2, -h / 2, w / 2, -h / 2] },
+        { type: "line" as const, params: [w / 2, -h / 2, w / 2, h / 2] },
+        { type: "line" as const, params: [w / 2, h / 2, -w / 2, h / 2] },
+        { type: "line" as const, params: [-w / 2, h / 2, -w / 2, -h / 2] },
+    ];
+
+    test("a body through three sections, straight from each to the next", () => {
+        const doc = newDoc();
+        const result = run(doc, [
+            {
+                op: "loft",
+                id: "bar",
+                ruled: true,
+                sections: [
+                    { plane: { base: "XY", offset: 0 }, entities: rect(10, 6) },
+                    { plane: { base: "XY", offset: 20 }, entities: rect(6, 4) },
+                    { plane: { base: "XY", offset: 40 }, entities: rect(8, 8) },
+                ],
+            },
+        ]);
+        const body = createdBody(doc, result, "bar");
+        expectClean(body);
+        const shape = body.shape.unchecked()!;
+        expect(shape.volume()).toBeCloseTo((20 / 6) * (60 + 160 + 24) + (20 / 6) * (24 + 168 + 64), 2);
+        const box = shape.boundingBox();
+        expect(box.min.z).toBeCloseTo(0, 4);
+        expect(box.max.z).toBeCloseTo(40, 4);
+        expect(box.max.x).toBeCloseTo(5, 4);
+    });
+
+    test("sections on free planes; a cut lands in the lofted body afterwards", () => {
+        const doc = newDoc();
+        const ring = (r: number) =>
+            [
+                [r, 0],
+                [0, r],
+                [-r, 0],
+                [0, -r],
+            ].map((p, k, a) => ({
+                type: "arc" as const,
+                params: [0, 0, p[0], p[1], a[(k + 1) % 4][0], a[(k + 1) % 4][1]],
+            }));
+        const result = run(doc, [
+            {
+                op: "loft",
+                id: "rod",
+                ruled: true,
+                sections: [
+                    { plane: { origin: [0, 0, 0], normal: [0, 0, 1], x: [1, 0, 0] }, entities: ring(2) },
+                    { plane: { origin: [0, 0, 10], normal: [0, 0, 1], x: [1, 0, 0] }, entities: ring(2) },
+                ],
+            },
+            {
+                op: "sketch",
+                id: "s",
+                plane: { base: "XY", offset: -1 },
+                entities: [{ type: "circle", params: [0, 0, 1] }],
+            },
+            { op: "extrude", id: "h", sketch: "s", depth: 20 },
+            { op: "boolean", id: "x", body: "rod", operation: "cut", tools: ["h"] },
+        ]);
+        const body = createdBody(doc, result, "rod");
+        expectClean(body);
+        expect(body.shape.unchecked()!.volume()).toBeCloseTo(Math.PI * (4 - 1) * 10, 2);
+    });
+
+    test("sections that do not match are refused in words", () => {
+        const doc = newDoc();
+        expect(() =>
+            run(doc, [
+                {
+                    op: "loft",
+                    id: "bad",
+                    sections: [
+                        { plane: { base: "XY", offset: 0 }, entities: rect(4, 4) },
+                        { plane: { base: "XY", offset: 5 }, entities: rect(4, 4).slice(0, 3) },
+                    ],
+                },
+            ]),
+        ).toThrow(/same entities/);
+        expect(nodeIds(doc)).toEqual([]);
     });
 });
 

@@ -1376,6 +1376,103 @@ const tests = {
             );
         return log.ok();
     },
+    // U5 — a LOFT (runtime 44): a body run through a row of cross-sections, what an extrude cannot say (a spectacle
+    // temple's section changes all the way along it). Sections are closed loops with the same entities in the same
+    // order; `ruled` runs straight from each to the next; a section may stand on any plane in space (a wire's sections
+    // square to its path). The body is kept like an import, so a cut made later lands in it like in any other body.
+    async U5(log) {
+        const rect = (w, h) => [
+            { type: "line", params: [-w / 2, -h / 2, w / 2, -h / 2] },
+            { type: "line", params: [w / 2, -h / 2, w / 2, h / 2] },
+            { type: "line", params: [w / 2, h / 2, -w / 2, h / 2] },
+            { type: "line", params: [-w / 2, h / 2, -w / 2, -h / 2] },
+        ];
+        const ring = (r) =>
+            [
+                [r, 0],
+                [0, r],
+                [-r, 0],
+                [0, -r],
+            ].map((p, k, a) => ({
+                type: "arc",
+                params: [0, 0, p[0], p[1], a[(k + 1) % 4][0], a[(k + 1) % 4][1]],
+            }));
+        const free = (z) => ({ origin: [30, 0, z], normal: [0, 0, 1], x: [1, 0, 0] });
+        const r = await replay([
+            {
+                id: "t",
+                ops: [
+                    {
+                        op: "loft",
+                        id: "bar",
+                        name: "Bar",
+                        ruled: true,
+                        color: "#223344",
+                        sections: [
+                            { plane: { base: "XY", offset: 0 }, entities: rect(10, 6) },
+                            { plane: { base: "XY", offset: 20 }, entities: rect(6, 4) },
+                            { plane: { base: "XY", offset: 40 }, entities: rect(8, 8) },
+                        ],
+                    },
+                    {
+                        op: "loft",
+                        id: "rod",
+                        name: "Rod",
+                        ruled: true,
+                        sections: [
+                            { plane: free(0), entities: ring(1) },
+                            { plane: free(10), entities: ring(1) },
+                        ],
+                    },
+                ],
+            },
+            {
+                id: "c",
+                ops: [
+                    {
+                        op: "sketch",
+                        id: "s",
+                        plane: { base: "XY", offset: -1 },
+                        entities: [{ type: "circle", params: [0, 0, 1] }],
+                    },
+                    { op: "extrude", id: "h", sketch: "s", depth: 50 },
+                    { op: "boolean", id: "x", body: "t:bar", operation: "cut", tools: ["h"] },
+                ],
+            },
+        ]);
+        if (r.failed.length) return log.fail(`the loft did not build: ${r.failed[0].error}`);
+        const bar = await volume("t:bar");
+        const rod = await volume("t:rod");
+        const bb = await bbox("t:bar");
+        // two prismatoids, h/6 (A1 + 4 Am + A2): 813.33 + 853.33, less a d2 hole 40 long
+        const want = (20 / 6) * (60 + 160 + 24) + (20 / 6) * (24 + 168 + 64) - Math.PI * 40;
+        log.note(
+            `bar ${bar.toFixed(3)} (want ${want.toFixed(3)}), rod ${rod.toFixed(3)}, bbox ${JSON.stringify(bb)}`,
+        );
+        if (!near(bar, want, 0.05))
+            return log.fail(`the lofted bar with its hole is ${want.toFixed(2)} mm3, got ${bar}`);
+        if (!near(rod, Math.PI * 10, 0.01))
+            return log.fail(`a rod of r 1 x 10 on free planes is 31.416 mm3, got ${rod}`);
+        const uneven = await replay([
+            {
+                id: "u",
+                ops: [
+                    {
+                        op: "loft",
+                        id: "bad",
+                        sections: [
+                            { plane: { base: "XY", offset: 0 }, entities: rect(4, 4) },
+                            { plane: { base: "XY", offset: 5 }, entities: ring(2).slice(0, 3) },
+                        ],
+                    },
+                ],
+            },
+        ]).catch((e) => ({ failed: [{ error: e.message }] }));
+        const why = uneven.failed[0]?.error ?? "";
+        log.note(`sections that do not match: ${why.slice(0, 160)}`);
+        if (!/entities/.test(why)) return log.fail("a loft whose sections differ must be refused in words");
+        return log.ok();
+    },
     // E1 — esoul.explode: a VIEW-ONLY explode moves each part's drawn body by factor × k and leaves the model alone.
     async E1(log) {
         const parts = [

@@ -11,6 +11,8 @@ import {
     type IFace,
     type INode,
     type IShape,
+    type IVertex,
+    type IWire,
     LENGTH_UNITS,
     Material,
     Matrix4,
@@ -35,11 +37,14 @@ import type {
 import { ParametricBodyNode } from "../parametricBodyNode";
 import { captureFaceRef, type PlaneFaceRef, sketchPlaneOfFace } from "../sketch/planeRef";
 import {
+    arcAngles,
     ConstraintKind,
+    rawArcSweep,
     type SketchConstraintData,
     type SketchData,
     type SketchEntityData,
     type SketchEntityType,
+    toWorld,
 } from "../sketch/sketchModel";
 import { SketchNode } from "../sketch/sketchNode";
 import { SketchSolver } from "../sketch/solver";
@@ -66,6 +71,7 @@ export type ParametricOp =
     | TransformOp
     | StyleOp
     | ImportOp
+    | LoftOp
     | FeaturesOp;
 
 export interface SketchOp {
@@ -235,6 +241,44 @@ export interface ImportOp {
     opacity?: number;
 }
 
+/**
+ * A body run through a row of cross-sections — what an extrude cannot say: a section that changes along the part
+ * (a spectacle temple: 5.5 x 6.5 with R0.5 corners at the hinge, 3.2 x 3.3 with a rounded inside at the ear, a
+ * paddle at the tip). Each section is a CLOSED loop of lines and arcs in its own plane's (u, v), written like a
+ * sketch's entities; every section has the same number of entities, in the same order and the same way round, so
+ * entity k of one section runs into entity k of the next. The body passes smoothly through every section
+ * (`ruled: true`: straight from each to the next — with many sections close together that is the dependable form;
+ * the smooth form can swing wide between unevenly spaced sections, so check its bounding box). The first or the
+ * last section may be a single `point`, which closes that end. It is kept like an imported shape (one base feature), so cuts,
+ * fuses, fillets and sketches on its faces treat it like any other body.
+ */
+export interface LoftPlane {
+    origin: [number, number, number];
+    normal: [number, number, number];
+    x: [number, number, number];
+}
+
+export interface LoftOp {
+    op: "loft";
+    id: string;
+    nodeId?: string;
+    featureId?: string;
+    name?: string;
+    /**
+     * `point: [u, v]` in place of `entities` (first or last section only): the body closes to that point.
+     * A section's plane is a sketch plane, or any plane in space: `{ origin: [x,y,z], normal: [x,y,z], x: [x,y,z] }`
+     * (u runs along `x`, v along normal × x) — a wire's sections stand square to its path.
+     */
+    sections: {
+        plane?: SketchOp["plane"] | LoftPlane;
+        entities?: SketchOp["entities"];
+        point?: [number | string, number | string];
+    }[];
+    ruled?: boolean;
+    color?: string;
+    opacity?: number;
+}
+
 /** Colour a node (a body, an imported shape): a material with that colour is found or made in the document. */
 export interface StyleOp {
     op: "style";
@@ -355,6 +399,9 @@ function runOp(state: State, op: ParametricOp): void {
             break;
         case "import":
             runImportOp(state, op);
+            break;
+        case "loft":
+            runLoftOp(state, op);
             break;
         case "editFeature":
             runEditFeatureOp(state, op);
@@ -968,6 +1015,165 @@ function runImportOp(state: State, op: ImportOp): void {
         if (op.color !== undefined)
             applyStyle(state, resolveNode(state, id, "imported body"), op.color, op.opacity);
     });
+}
+
+/** The two ends of a section entity in (u, v), in the order it is written (an arc runs counter-clockwise). */
+function sectionEnds(entity: {
+    type: SketchEntityType;
+    params: number[];
+}): [[number, number], [number, number]] {
+    const p = entity.params;
+    if (entity.type === "line")
+        return [
+            [p[0], p[1]],
+            [p[2], p[3]],
+        ];
+    const [a0, sweep] = arcAngles(p);
+    const r = Math.hypot(p[2] - p[0], p[3] - p[1]);
+    return [
+        [p[2], p[3]],
+        [p[0] + r * Math.cos(a0 + sweep), p[1] + r * Math.sin(a0 + sweep)],
+    ];
+}
+
+function loftPlane(p: LoftPlane, where: string): Plane {
+    const vec = (v: unknown, name: string): XYZ => {
+        if (
+            !Array.isArray(v) ||
+            v.length !== 3 ||
+            !v.every((n) => typeof n === "number" && Number.isFinite(n))
+        )
+            throw new Error(`${where}: plane ${name} is three numbers [x, y, z]`);
+        return new XYZ({ x: v[0], y: v[1], z: v[2] });
+    };
+    const origin = vec(p.origin, "origin");
+    const normal = vec(p.normal, "normal");
+    const x = vec(p.x, "x");
+    if (normal.length() < 1e-9 || x.length() < 1e-9)
+        throw new Error(`${where}: plane normal and x cannot be zero`);
+    const n = normal.normalize() as XYZ;
+    // x made square to the normal
+    const flat = x.sub(n.multiply(x.dot(n)));
+    if (flat.length() < 1e-9) throw new Error(`${where}: plane x runs along the normal`);
+    return new Plane({ origin, normal: n, xvec: flat.normalize() as XYZ });
+}
+
+function runLoftOp(state: State, op: LoftOp): void {
+    if (!Array.isArray(op.sections) || op.sections.length < 2)
+        throw new Error("loft needs `sections`: two closed loops at least");
+    if (op.sections.length > 400) throw new Error(`loft: ${op.sections.length} sections (400 at most)`);
+    const scope = state.document.variables.evaluate().scope;
+    const owned: { dispose(): void }[] = [];
+    const wires: (IWire | IVertex)[] = [];
+    let count = -1;
+    try {
+        op.sections.forEach((section, index) => {
+            const where = `loft "${op.id}" section ${index + 1}`;
+            const free =
+                typeof section.plane === "object" && section.plane !== null && "origin" in section.plane
+                    ? section.plane
+                    : undefined;
+            const stand: SketchOp = {
+                op: "sketch",
+                id: where,
+                plane: free ? undefined : (section.plane as SketchOp["plane"]),
+                entities: section.entities ?? [],
+            };
+            const plane = free ? loftPlane(free, where) : resolveSketchPlane(state, stand).plane;
+            if (section.point !== undefined) {
+                if (index !== 0 && index !== op.sections.length - 1)
+                    throw new Error(`${where}: only the first or the last section can be a point`);
+                const [u, v] = section.point.map((p, k) => sketchNumber(p, scope, `${where} point ${k}`));
+                const vertex = shapeFactory.point(toWorld(plane, u, v));
+                if (!vertex.isOk) throw new Error(`${where}: ${vertex.error}`);
+                owned.push(vertex.value);
+                wires.push(vertex.value);
+                return;
+            }
+            const entities = expandSketchEntities(stand, scope);
+            if (entities.length === 0) throw new Error(`${where} is empty`);
+            if (count < 0) count = entities.length;
+            else if (entities.length !== count)
+                throw new Error(
+                    `${where} has ${entities.length} entities and the first has ${count}: every section is drawn with the same entities in the same order`,
+                );
+            if (entities.length > 1) {
+                if (entities.some((e) => e.type === "circle"))
+                    throw new Error(`${where}: a circle is a whole section on its own`);
+                // one closed loop, in the order written: entity k meets entity k+1 at an end, the last meets the first
+                const ends = entities.map(sectionEnds);
+                const near = (a: [number, number], b: [number, number]) =>
+                    Math.hypot(a[0] - b[0], a[1] - b[1]) < 1e-6;
+                ends.forEach((e, k) => {
+                    const next = ends[(k + 1) % ends.length];
+                    if (!e.some((a) => next.some((b) => near(a, b))))
+                        throw new Error(
+                            `${where}: entity ${k} does not meet entity ${(k + 1) % ends.length} (ends ${JSON.stringify(e)} and ${JSON.stringify(next)}): a section is one closed loop, drawn in order`,
+                        );
+                });
+            }
+            const edges = entities.map((entity, k) => {
+                const p = entity.params;
+                let edge: ReturnType<typeof shapeFactory.line>;
+                if (entity.type === "line")
+                    edge = shapeFactory.line(toWorld(plane, p[0], p[1]), toWorld(plane, p[2], p[3]));
+                else if (entity.type === "circle")
+                    edge = shapeFactory.circle(plane.normal, toWorld(plane, p[0], p[1]), p[2]);
+                else {
+                    const raw = rawArcSweep(p);
+                    if (Math.hypot(p[2] - p[0], p[3] - p[1]) < 1e-7 || (raw >= 0 && raw <= 1e-3))
+                        throw new Error(
+                            `${where} entity ${k}: the arc is degenerate (no radius or no sweep)`,
+                        );
+                    edge = shapeFactory.arc(
+                        plane.normal,
+                        toWorld(plane, p[0], p[1]),
+                        toWorld(plane, p[2], p[3]),
+                        (arcAngles(p)[1] * 180) / Math.PI,
+                    );
+                }
+                if (!edge.isOk) throw new Error(`${where} entity ${k} (${entity.type}): ${edge.error}`);
+                owned.push(edge.value);
+                return edge.value;
+            });
+            const wire = shapeFactory.wire(edges);
+            if (!wire.isOk) throw new Error(`${where} does not join into one loop: ${wire.error}`);
+            owned.push(wire.value);
+            wires.push(wire.value);
+        });
+        const solid = shapeFactory.loft(wires, true, op.ruled === true, "c2");
+        if (!solid.isOk)
+            throw new Error(
+                `loft "${op.id}": the kernel could not run a body through the ${wires.length} sections: ${solid.error}`,
+            );
+        const volume = solid.value.volume();
+        const brep = shapeConverter.convertToBrep(solid.value);
+        solid.value.dispose();
+        if (!brep.isOk) throw new Error(`loft "${op.id}": the body could not be kept: ${brep.error}`);
+        if (!(Math.abs(volume) > 1e-9))
+            throw new Error(
+                `loft "${op.id}": the body has no volume — the sections do not make a closed solid (are they closed loops, in different planes?)`,
+            );
+        createBody(
+            state,
+            op.id,
+            op.name ?? "Loft",
+            [
+                {
+                    id: op.featureId ?? Id.generate(),
+                    type: "base",
+                    brep: brep.value,
+                    source: { format: "loft" },
+                },
+            ],
+            undefined,
+            op.nodeId,
+        );
+        if (op.color !== undefined)
+            applyStyle(state, resolveNode(state, op.id, "lofted body"), op.color, op.opacity);
+    } finally {
+        for (const o of owned) o.dispose();
+    }
 }
 
 function runFeaturesOp(state: State, op: FeaturesOp): void {
