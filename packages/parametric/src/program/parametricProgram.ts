@@ -272,6 +272,16 @@ export interface CopyOp {
      * spectacle front copied four times for four laminations would otherwise be kept four times over.
      */
     within?: string;
+    /**
+     * The copy takes the source's place: the source leaves the model (with the tools it had consumed), as `within`
+     * does. For the LAST part of a split, where every part is a copy within its region: the remainder then needs no
+     * cut on the source itself. That matters for a body with a long history: a kernel that has just loaded the model
+     * from a geometry cache re-runs that whole history when one more feature is added to the body, or when a boolean
+     * takes it as a tool (a boolean maps face ids through its inputs) — 102 s instead of 2 s for a spectacle front
+     * of 15 features (2026-12-31). A copy reads the shape as it stands and asks for no history. Refused while
+     * another body still reads the source or anything it holds.
+     */
+    replace?: boolean;
     name?: string;
     color?: string;
     opacity?: number;
@@ -1221,6 +1231,27 @@ function runCopyOp(state: State, op: CopyOp): void {
         const m = node.worldTransform();
         return m.equals(Matrix4.identity()) ? local : local.transformedMul(m);
     };
+    if (op.replace) {
+        // Nothing outside may read what leaves: a boolean whose tool has gone reports "tool not found" at its next rebuild.
+        const leaving = new Set<string>();
+        const collect = (n: INode) => {
+            leaving.add(n.id);
+            for (let c = (n as { firstChild?: INode }).firstChild; c !== undefined; c = c.nextSibling)
+                collect(c);
+        };
+        collect(source);
+        const reader = state.document.modelManager
+            .findNodes((n) => n instanceof ParametricBodyNode && !leaving.has(n.id))
+            .find((n) => {
+                const json = (n as ParametricBodyNode).featuresJson;
+                for (const id of leaving) if (json.includes(JSON.stringify(id))) return true;
+                return false;
+            });
+        if (reader !== undefined)
+            throw new Error(
+                `copy "${op.id}": "${source.name}" cannot be replaced while "${reader.name}" still reads it (or a body it holds)`,
+            );
+    }
     const owned: IShape[] = [];
     const placed = world(source, shape.value);
     if (placed !== shape.value) owned.push(placed);
@@ -1273,6 +1304,12 @@ function runCopyOp(state: State, op: CopyOp): void {
         (tool.parent as unknown as { remove(...items: INode[]): void } | undefined)?.remove(tool);
         // and out of the program's answer: it is no longer a body of the model
         if (tool instanceof ParametricBodyNode) state.touched.delete(tool);
+    }
+    if (op.replace) {
+        state.out.consumed.push({ nodeId: source.id, name: source.name, ownerId: body.id });
+        // as the limiting body above: out of the tree, not disposed, and no longer a body of the model
+        (source.parent as unknown as { remove(...items: INode[]): void } | undefined)?.remove(source);
+        if (source instanceof ParametricBodyNode) state.touched.delete(source);
     }
     if (op.color !== undefined) applyStyle(state, body, op.color, op.opacity);
 }

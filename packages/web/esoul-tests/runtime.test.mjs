@@ -1539,6 +1539,70 @@ const tests = {
             return log.fail("the body a copy was kept within must leave the model");
         return log.ok();
     },
+    // U7 — COPY with `replace` (runtime 46): the last part of a split takes the source's place, so every part is a copy
+    // and nothing is cut from the source. What it is for: a model loaded from a geometry cache (every server build
+    // starts so) re-runs a body's whole history when one more feature is added to it or a boolean takes it as a tool;
+    // a copy reads the shape as it stands. So the split is made AFTER a snapshot load here.
+    async U7(log) {
+        const box = (x0, y0, x1, y1) => [
+            { type: "line", params: [x0, y0, x1, y0] },
+            { type: "line", params: [x1, y0, x1, y1] },
+            { type: "line", params: [x1, y1, x0, y1] },
+            { type: "line", params: [x0, y1, x0, y0] },
+        ];
+        const plate = {
+            id: "p",
+            ops: [
+                { op: "sketch", id: "s", plane: "XY", entities: box(0, 0, 40, 30) },
+                { op: "extrude", id: "plate", sketch: "s", depth: 10, name: "Plate" },
+                { op: "sketch", id: "s0", plane: "XY", entities: box(5, 5, 10, 10) },
+                { op: "extrude", id: "hole", sketch: "s0", depth: 10 },
+                { op: "boolean", id: "c0", body: "plate", operation: "cut", tools: ["hole"] },
+            ],
+        };
+        const r0 = await replay([plate]);
+        if (r0.failed.length) return log.fail(`the plate did not build: ${r0.failed[0].error}`);
+        const full = JSON.parse(content(await rpc("esoul.snapshot", { shapes: true })));
+        const r = await replay([
+            { id: "c", kind: "edit", serialized: full.serialized },
+            {
+                id: "q",
+                ops: [
+                    { op: "sketch", id: "s1", plane: "XY", entities: box(25, -5, 45, 40) },
+                    { op: "extrude", id: "k1", sketch: "s1", depth: 20 },
+                    { op: "copy", id: "right", node: "p:plate", within: "k1", name: "Plate, right part" },
+                    { op: "sketch", id: "s2", plane: "XY", entities: box(-5, -5, 25, 40) },
+                    { op: "extrude", id: "k2", sketch: "s2", depth: 20, name: "Limit" },
+                    {
+                        op: "copy",
+                        id: "left",
+                        node: "p:plate",
+                        within: "k2",
+                        replace: true,
+                        name: "Plate",
+                        color: "#161618",
+                    },
+                ],
+            },
+        ]);
+        if (r.failed.length) return log.fail(`the split did not build: ${r.failed[0].error}`);
+        const right = await volume("q:right");
+        const left = await volume("q:left");
+        const last = r.applied[r.applied.length - 1];
+        const bodies = last.bodies.map((x) => `${x.nodeId}=${x.name}`);
+        log.note(
+            `left ${left.toFixed(3)}, right ${right.toFixed(3)}; bodies after the split: ${bodies.join(", ")}`,
+        );
+        if (!near(right, 4500, 0.01)) return log.fail(`the right part is 4500 mm3, got ${right}`);
+        if (!near(left, 7250, 0.01))
+            return log.fail(`the part that replaces the source is 7250 mm3 (the hole kept), got ${left}`);
+        if (last.bodies.some((x) => x.nodeId === "p:plate"))
+            return log.fail("the replaced source must leave the model");
+        if (last.bodies.some((x) => x.name === "Limit"))
+            return log.fail("the body a copy was kept within must leave the model");
+        if (last.bodies.length !== 2) return log.fail(`two bodies are left, got ${bodies.join(", ")}`);
+        return log.ok();
+    },
     // E1 — esoul.explode: a VIEW-ONLY explode moves each part's drawn body by factor × k and leaves the model alone.
     async E1(log) {
         const parts = [

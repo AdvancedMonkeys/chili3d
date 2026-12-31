@@ -496,6 +496,58 @@ describe("copy", () => {
         expect(result.bodies.map((b) => b.nodeId)).not.toContain(k1);
     });
 
+    test("the last part of a split replaces the source: every part is a copy, nothing is cut from the source", () => {
+        const doc = newDoc();
+        const result = run(doc, [
+            { op: "sketch", id: "s1", plane: "XY", entities: rect(0, 0, 40, 30) },
+            { op: "extrude", id: "plate", sketch: "s1", depth: 10, name: "Plate" },
+            { op: "sketch", id: "s0", plane: "XY", entities: rect(5, 5, 10, 10) },
+            { op: "extrude", id: "hole", sketch: "s0", depth: 10 },
+            { op: "boolean", id: "c0", body: "plate", operation: "cut", tools: ["hole"] },
+            { op: "sketch", id: "s2", plane: "XY", entities: rect(25, -5, 45, 40) },
+            { op: "extrude", id: "k1", sketch: "s2", depth: 20 },
+            { op: "copy", id: "right", node: "plate", within: "k1", name: "Plate, right part" },
+            { op: "sketch", id: "s3", plane: "XY", entities: rect(-5, -5, 25, 40) },
+            { op: "extrude", id: "k2", sketch: "s3", depth: 20 },
+            {
+                op: "copy",
+                id: "left",
+                node: "plate",
+                within: "k2",
+                replace: true,
+                name: "Plate",
+                color: "#161618",
+            },
+        ]);
+        const right = createdBody(doc, result, "right");
+        const left = createdBody(doc, result, "left");
+        expectClean(right);
+        expectClean(left);
+        expect(right.shape.unchecked()!.volume()).toBeCloseTo(15 * 30 * 10, 3);
+        expect(left.shape.unchecked()!.volume()).toBeCloseTo(25 * 30 * 10 - 5 * 5 * 10, 3);
+        expect(left.name).toBe("Plate");
+        expect(extent(left)).toEqual([0, 0, 0, 25, 30, 10]);
+        // the source left the model, with the cutter it had consumed; so did the limiting body
+        const id = (op: string) => result.created.find((c) => c.id === op)!.nodeId;
+        for (const gone of ["plate", "hole", "k2"]) expect(nodeIds(doc)).not.toContain(id(gone));
+        expect(result.consumed.map((c) => c.nodeId)).toContain(id("plate"));
+        expect(result.bodies.map((b) => b.nodeId)).not.toContain(id("plate"));
+        expect(result.bodies.map((b) => b.nodeId)).toContain(id("left"));
+    });
+
+    test("a source another body still reads is not replaced", () => {
+        const doc = newDoc();
+        const message = runExpectingFailure(doc, [
+            { op: "sketch", id: "s1", plane: "XY", entities: rect(0, 0, 10, 10) },
+            { op: "extrude", id: "cube", sketch: "s1", depth: 10, name: "Cube" },
+            { op: "sketch", id: "s2", plane: "XY", entities: rect(5, 5, 20, 20) },
+            { op: "extrude", id: "block", sketch: "s2", depth: 10, name: "Block" },
+            { op: "boolean", id: "c", body: "block", operation: "cut", tools: ["cube"], consumeTools: false },
+            { op: "copy", id: "twin", node: "cube", replace: true },
+        ]);
+        expect(message).toMatch(/"Cube" cannot be replaced while "Block" still reads it/);
+    });
+
     test("a copy within a body that misses the source is refused in words", () => {
         const doc = newDoc();
         const message = runExpectingFailure(doc, [
