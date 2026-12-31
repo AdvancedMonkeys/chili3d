@@ -72,6 +72,7 @@ export type ParametricOp =
     | StyleOp
     | ImportOp
     | LoftOp
+    | CopyOp
     | FeaturesOp;
 
 export interface SketchOp {
@@ -252,6 +253,30 @@ export interface ImportOp {
  * last section may be a single `point`, which closes that end. It is kept like an imported shape (one base feature), so cuts,
  * fuses, fillets and sketches on its faces treat it like any other body.
  */
+/**
+ * A body copied as it stands now: a new body whose shape is the source's shape at this point of the program, placed
+ * where the source is. It keeps no link to the source, so what happens to the source afterwards does not reach it.
+ * What a boolean with kept tools cannot say: "split this body in two" is a copy cut down to one part and the
+ * original cut down to the other — with `consumeTools: false` the second cut would empty the first.
+ */
+export interface CopyOp {
+    op: "copy";
+    id: string;
+    nodeId?: string;
+    featureId?: string;
+    /** The body to copy: an op id of this program or a node id. */
+    node: string;
+    /**
+     * Keep only the part of the copy that lies inside this body (an op id or a node id). That body is construction
+     * geometry and is used up: it leaves the model. The copy then holds its part alone, not the whole source — a
+     * spectacle front copied four times for four laminations would otherwise be kept four times over.
+     */
+    within?: string;
+    name?: string;
+    color?: string;
+    opacity?: number;
+}
+
 export interface LoftPlane {
     origin: [number, number, number];
     normal: [number, number, number];
@@ -265,7 +290,9 @@ export interface LoftOp {
     featureId?: string;
     name?: string;
     /**
-     * `point: [u, v]` in place of `entities` (first or last section only): the body closes to that point.
+     * `point: [u, v]` in place of `entities` (first or last section only): the body closes to that point. The kernel
+     * often refuses it on a long row of sections (a 144-section temple: "Failed to loft" after three minutes); end in a
+     * small flat section instead.
      * A section's plane is a sketch plane, or any plane in space: `{ origin: [x,y,z], normal: [x,y,z], x: [x,y,z] }`
      * (u runs along `x`, v along normal × x) — a wire's sections stand square to its path.
      */
@@ -288,6 +315,8 @@ export interface StyleOp {
     color: string;
     /** 0 (clear) .. 1 (solid); default 1. */
     opacity?: number;
+    /** A new name for the body (what a person reads in the tree, and what an export calls the part). */
+    name?: string;
 }
 
 export interface FeaturesOp {
@@ -402,6 +431,9 @@ function runOp(state: State, op: ParametricOp): void {
             break;
         case "loft":
             runLoftOp(state, op);
+            break;
+        case "copy":
+            runCopyOp(state, op);
             break;
         case "editFeature":
             runEditFeatureOp(state, op);
@@ -930,6 +962,7 @@ function applyStyle(state: State, node: INode, color: string, opacity: number | 
 function runStyleOp(state: State, op: StyleOp): void {
     const node = resolveNode(state, op.node, "style target");
     applyStyle(state, node, op.color, op.opacity);
+    if (typeof op.name === "string" && op.name.trim()) node.name = op.name.trim();
     state.refs.set(op.id, node.id);
 }
 
@@ -1174,6 +1207,74 @@ function runLoftOp(state: State, op: LoftOp): void {
     } finally {
         for (const o of owned) o.dispose();
     }
+}
+
+function runCopyOp(state: State, op: CopyOp): void {
+    const source = resolveNode(state, op.node, "copy source");
+    if (!(source instanceof ShapeNode))
+        throw new Error(`copy source "${source.name}" is a ${source.constructor.name}, not a body`);
+    const shape = source.shape;
+    if (!shape.isOk) throw new Error(`copy: "${source.name}" has no shape to copy: ${shape.error}`);
+    // The copy stands where the source stands: its shape is written in world coordinates, and the new body has no
+    // transform of its own.
+    const world = (node: ShapeNode, local: IShape): IShape => {
+        const m = node.worldTransform();
+        return m.equals(Matrix4.identity()) ? local : local.transformedMul(m);
+    };
+    const owned: IShape[] = [];
+    const placed = world(source, shape.value);
+    if (placed !== shape.value) owned.push(placed);
+    let kept = placed;
+    let tool: ShapeNode | undefined;
+    try {
+        if (op.within !== undefined) {
+            const node = resolveNode(state, op.within, "copy `within`");
+            if (!(node instanceof ShapeNode) || !node.shape.isOk)
+                throw new Error(`copy "${op.id}": \`within\` "${op.within}" is not a body with a shape`);
+            if (node.id === source.id)
+                throw new Error(`copy "${op.id}": a body cannot be kept within itself`);
+            const limit = world(node, node.shape.value);
+            if (limit !== node.shape.value) owned.push(limit);
+            const part = shapeFactory.booleanCommon([placed], [limit]);
+            if (!part.isOk)
+                throw new Error(
+                    `copy "${op.id}": the part inside "${node.name}" could not be cut: ${part.error}`,
+                );
+            owned.push(part.value);
+            if (!(Math.abs(part.value.volume()) > 1e-9))
+                throw new Error(`copy "${op.id}": no part of "${source.name}" lies inside "${node.name}"`);
+            kept = part.value;
+            tool = node;
+        }
+        const brep = shapeConverter.convertToBrep(kept);
+        if (!brep.isOk) throw new Error(`copy "${op.id}": the shape could not be kept: ${brep.error}`);
+        createBody(
+            state,
+            op.id,
+            op.name ?? `${source.name} copy`,
+            [
+                {
+                    id: op.featureId ?? Id.generate(),
+                    type: "base",
+                    brep: brep.value,
+                    source: { format: "copy" },
+                },
+            ],
+            undefined,
+            op.nodeId,
+        );
+    } finally {
+        for (const o of owned) o.dispose();
+    }
+    const body = resolveNode(state, op.id, "copied body");
+    if (tool !== undefined) {
+        state.out.consumed.push({ nodeId: tool.id, name: tool.name, ownerId: body.id });
+        // out of the tree, not disposed: the undo record of this program still holds the node
+        (tool.parent as unknown as { remove(...items: INode[]): void } | undefined)?.remove(tool);
+        // and out of the program's answer: it is no longer a body of the model
+        if (tool instanceof ParametricBodyNode) state.touched.delete(tool);
+    }
+    if (op.color !== undefined) applyStyle(state, body, op.color, op.opacity);
 }
 
 function runFeaturesOp(state: State, op: FeaturesOp): void {

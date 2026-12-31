@@ -1473,6 +1473,72 @@ const tests = {
         if (!/entities/.test(why)) return log.fail("a loft whose sections differ must be refused in words");
         return log.ok();
     },
+    // U6 — a COPY (runtime 45): a body copied as it stands now, with no link to its source. A body is split in two by
+    // cutting a copy down to one part and the original down to the other (a spectacle front's laminations: spliced
+    // acetate, one body per colour). With a kept tool instead (`consumeTools: false`) the first part follows the
+    // source and empties when the source is cut. And `style` renames a body.
+    async U6(log) {
+        const box = (x0, y0, x1, y1) => [
+            { type: "line", params: [x0, y0, x1, y0] },
+            { type: "line", params: [x1, y0, x1, y1] },
+            { type: "line", params: [x1, y1, x0, y1] },
+            { type: "line", params: [x0, y1, x0, y0] },
+        ];
+        const r = await replay([
+            {
+                id: "p",
+                ops: [
+                    { op: "sketch", id: "s", plane: "XY", entities: box(0, 0, 40, 30) },
+                    { op: "extrude", id: "plate", sketch: "s", depth: 10, name: "Plate" },
+                ],
+            },
+            {
+                id: "q",
+                ops: [
+                    { op: "copy", id: "right", node: "p:plate", name: "Plate, right part", color: "#e8607a" },
+                    { op: "sketch", id: "s1", plane: "XY", entities: box(25, -5, 45, 40) },
+                    { op: "extrude", id: "k1", sketch: "s1", depth: 20 },
+                    { op: "boolean", id: "c1", body: "right", operation: "common", tools: ["k1"] },
+                    { op: "sketch", id: "s2", plane: "XY", entities: box(25, -5, 45, 40) },
+                    { op: "extrude", id: "k2", sketch: "s2", depth: 20 },
+                    { op: "boolean", id: "c2", body: "p:plate", operation: "cut", tools: ["k2"] },
+                    { op: "style", id: "st", node: "p:plate", color: "#161618", name: "Plate, left part" },
+                ],
+            },
+            {
+                // `within`: the copy keeps only the part inside a body, which is used up (it leaves the model)
+                id: "w",
+                ops: [
+                    { op: "sketch", id: "s3", plane: "XY", entities: box(-5, -5, 10, 40) },
+                    { op: "extrude", id: "k3", sketch: "s3", depth: 20, name: "Limit" },
+                    { op: "copy", id: "strip", node: "p:plate", within: "k3", name: "Plate, a strip of it" },
+                ],
+            },
+        ]);
+        if (r.failed.length) return log.fail(`the split did not build: ${r.failed[0].error}`);
+        const right = await volume("q:right");
+        const left = await volume("p:plate");
+        const names = Object.fromEntries(r.applied.flatMap((a) => a.bodies.map((b) => [b.nodeId, b.name])));
+        log.note(`left ${left.toFixed(3)}, right ${right.toFixed(3)}, names ${JSON.stringify(names)}`);
+        if (!near(right, 4500, 0.01))
+            return log.fail(`the copy keeps its part (4500 mm3) after the source is cut, got ${right}`);
+        if (!near(left, 7500, 0.01))
+            return log.fail(`the source cut down to the other part is 7500 mm3, got ${left}`);
+        if (names["p:plate"] !== "Plate, left part")
+            return log.fail(`style renames a body, got ${names["p:plate"]}`);
+        if (names["q:right"] !== "Plate, right part")
+            return log.fail(`the copy takes its own name, got ${names["q:right"]}`);
+        const strip = await volume("w:strip");
+        const last = r.applied[r.applied.length - 1];
+        log.note(
+            `strip ${strip.toFixed(3)}; bodies of its step: ${last.bodies.map((x) => x.name).join(", ")}`,
+        );
+        if (!near(strip, 3000, 0.01))
+            return log.fail(`a copy kept within x < 10 of the left part is 3000 mm3, got ${strip}`);
+        if (last.bodies.some((x) => x.name === "Limit"))
+            return log.fail("the body a copy was kept within must leave the model");
+        return log.ok();
+    },
     // E1 — esoul.explode: a VIEW-ONLY explode moves each part's drawn body by factor × k and leaves the model alone.
     async E1(log) {
         const parts = [

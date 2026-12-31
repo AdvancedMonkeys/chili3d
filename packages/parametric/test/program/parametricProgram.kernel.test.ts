@@ -446,6 +446,92 @@ describe("loft", () => {
     });
 });
 
+describe("copy", () => {
+    test("a body split in two: a copy cut down to one part, the original to the other", () => {
+        const doc = newDoc();
+        const result = run(doc, [
+            { op: "sketch", id: "s1", plane: "XY", entities: rect(0, 0, 40, 30) },
+            { op: "extrude", id: "plate", sketch: "s1", depth: 10, name: "Plate" },
+            // the part to split off: everything right of x = 25
+            { op: "copy", id: "right", node: "plate", name: "Plate, right part", color: "#e8607a" },
+            { op: "sketch", id: "s2", plane: "XY", entities: rect(25, -5, 45, 40) },
+            { op: "extrude", id: "k1", sketch: "s2", depth: 20 },
+            { op: "boolean", id: "c1", body: "right", operation: "common", tools: ["k1"] },
+            { op: "sketch", id: "s3", plane: "XY", entities: rect(25, -5, 45, 40) },
+            { op: "extrude", id: "k2", sketch: "s3", depth: 20 },
+            { op: "boolean", id: "c2", body: "plate", operation: "cut", tools: ["k2"] },
+        ]);
+        const plate = createdBody(doc, result, "plate");
+        const right = createdBody(doc, result, "right");
+        expectClean(plate);
+        expectClean(right);
+        // the copy kept its part although the original was cut afterwards: it holds no link to it
+        expect(right.shape.unchecked()!.volume()).toBeCloseTo(15 * 30 * 10, 3);
+        expect(plate.shape.unchecked()!.volume()).toBeCloseTo(25 * 30 * 10, 3);
+        expect(right.name).toBe("Plate, right part");
+        expect(extent(right)).toEqual([25, 0, 0, 40, 30, 10]);
+    });
+
+    test("a copy kept within a body holds that part alone, and the body is used up", () => {
+        const doc = newDoc();
+        const result = run(doc, [
+            { op: "sketch", id: "s1", plane: "XY", entities: rect(0, 0, 40, 30) },
+            { op: "extrude", id: "plate", sketch: "s1", depth: 10, name: "Plate" },
+            { op: "sketch", id: "s2", plane: "XY", entities: rect(25, -5, 45, 40) },
+            { op: "extrude", id: "k1", sketch: "s2", depth: 20 },
+            { op: "copy", id: "right", node: "plate", within: "k1", name: "Plate, right part" },
+            { op: "sketch", id: "s3", plane: "XY", entities: rect(25, -5, 45, 40) },
+            { op: "extrude", id: "k2", sketch: "s3", depth: 20 },
+            { op: "boolean", id: "c2", body: "plate", operation: "cut", tools: ["k2"] },
+        ]);
+        const right = createdBody(doc, result, "right");
+        expectClean(right);
+        expect(right.shape.unchecked()!.volume()).toBeCloseTo(15 * 30 * 10, 3);
+        expect(extent(right)).toEqual([25, 0, 0, 40, 30, 10]);
+        expect(createdBody(doc, result, "plate").shape.unchecked()!.volume()).toBeCloseTo(25 * 30 * 10, 3);
+        // the limiting body left the model
+        const k1 = result.created.find((c) => c.id === "k1")!.nodeId;
+        expect(nodeIds(doc)).not.toContain(k1);
+        expect(result.consumed.map((c) => c.nodeId)).toContain(k1);
+        expect(result.bodies.map((b) => b.nodeId)).not.toContain(k1);
+    });
+
+    test("a copy within a body that misses the source is refused in words", () => {
+        const doc = newDoc();
+        const message = runExpectingFailure(doc, [
+            { op: "sketch", id: "s1", plane: "XY", entities: rect(0, 0, 10, 10) },
+            { op: "extrude", id: "cube", sketch: "s1", depth: 10, name: "Cube" },
+            { op: "sketch", id: "s2", plane: "XY", entities: rect(50, 50, 60, 60) },
+            { op: "extrude", id: "far", sketch: "s2", depth: 10, name: "Far" },
+            { op: "copy", id: "none", node: "cube", within: "far" },
+        ]);
+        expect(message).toMatch(/no part of "Cube" lies inside "Far"/);
+    });
+
+    test("a moved body is copied where it stands", () => {
+        const doc = newDoc();
+        const result = run(doc, [
+            { op: "sketch", id: "s1", plane: "XY", entities: rect(0, 0, 10, 10) },
+            { op: "extrude", id: "cube", sketch: "s1", depth: 10 },
+            { op: "transform", id: "m", node: "cube", translate: { x: 100, y: 0, z: 0 } },
+            { op: "copy", id: "twin", node: "cube" },
+        ]);
+        const twin = createdBody(doc, result, "twin");
+        expectClean(twin);
+        expect(extent(twin)).toEqual([100, 0, 0, 110, 10, 10]);
+    });
+
+    test("style renames a body", () => {
+        const doc = newDoc();
+        const result = run(doc, [
+            { op: "sketch", id: "s1", plane: "XY", entities: rect(0, 0, 10, 10) },
+            { op: "extrude", id: "cube", sketch: "s1", depth: 10, name: "Lens R" },
+            { op: "style", id: "st", node: "cube", color: "#2f3a33", opacity: 0.55, name: "Lens L (glass)" },
+        ]);
+        expect(createdBody(doc, result, "cube").name).toBe("Lens L (glass)");
+    });
+});
+
 describe("model tree icons", () => {
     test("a sketch reads apart from the solid it feeds", () => {
         const doc = newDoc();

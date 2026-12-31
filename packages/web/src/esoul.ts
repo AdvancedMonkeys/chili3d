@@ -59,7 +59,7 @@ import { Loading } from "./loading";
 
 const TAG = "esoulCad";
 const VERSION = 1;
-const RUNTIME_VERSION = "chili3d-0.7.1+esoul.44";
+const RUNTIME_VERSION = "chili3d-0.7.1+esoul.45";
 const EDIT_DEBOUNCE_MS = 1200;
 
 const params = new URLSearchParams(window.location.search);
@@ -182,6 +182,7 @@ function withDeterministicIds(stepId: string, ops: unknown[]): unknown[] {
             op.op === "revolve" ||
             op.op === "import" ||
             op.op === "loft" ||
+            op.op === "copy" ||
             (op.op === "extrude" && !op.body);
         const makesFeature =
             op.op === "extrude" ||
@@ -190,7 +191,8 @@ function withDeterministicIds(stepId: string, ops: unknown[]): unknown[] {
             op.op === "chamfer" ||
             op.op === "boolean" ||
             op.op === "import" ||
-            op.op === "loft";
+            op.op === "loft" ||
+            op.op === "copy";
         const withFeature =
             makesFeature && !(op as { featureId?: string }).featureId
                 ? { featureId: `${stepId}:${op.id}` }
